@@ -131,6 +131,12 @@ async def start_consumer(channel: str = "fileserver:events"):
         durable = bool(event.get("must_deliver"))
         started = 0
         for handler in handlers:
+            # The retry scanner invokes dispatch directly, so enforce the
+            # same bounded active-handler cap here as the pub/sub dispatcher.
+            # Leaving the durable record in the retry ledger lets a later
+            # scan retry it without creating an unbounded task set.
+            if len(active) >= MAX_HANDLER_TASKS:
+                break
             name = f"{handler.__module__}.{handler.__qualname__}"
             if durable:
                 if await redis.sismember(EVENT_DONE_PREFIX + event_id, name):
