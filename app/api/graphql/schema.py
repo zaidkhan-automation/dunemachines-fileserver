@@ -151,8 +151,14 @@ class Query:
         # search_service returns dict with asset dicts — convert to gql types
         async with AsyncSessionLocal() as db:
             results = []
-            for item in result.get("results", []):
-                asset = await asset_repo.get_by_id(db, item.get("id") or item.get("asset_id"), user["org_id"])
+            search_items = result.get("results", [])
+            assets_by_id = await asset_repo.get_by_ids(
+                db,
+                [str(item.get("id") or item.get("asset_id")) for item in search_items],
+                user["org_id"],
+            )
+            for item in search_items:
+                asset = assets_by_id.get(str(item.get("id") or item.get("asset_id")))
                 if asset:
                     results.append(SearchResult(
                         asset=_asset_to_gql(asset),
@@ -250,14 +256,14 @@ class Mutation:
 
         async with AsyncSessionLocal() as db:
             result = await asset_repo.soft_delete(db, id, user["org_id"])
-            await db.commit()
             if result:
                 from app.events.producers import publish_event
                 from app.events.event_types import EventType
                 await publish_event(EventType.ASSET_DELETED, {
                     "asset_id": id,
                     "org_id": user["org_id"],
-                })
+                }, db=db)
+            await db.commit()
             return result
 
 

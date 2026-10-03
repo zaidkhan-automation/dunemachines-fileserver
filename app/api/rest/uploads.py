@@ -145,7 +145,7 @@ async def init_upload(
             "asset_type": asset.asset_type,
             "parent_id": str(asset.parent_id) if asset.parent_id else None,
             "status": asset.status,
-        })
+        }, db=db)
 
         return result
 
@@ -246,6 +246,7 @@ async def complete_upload(
         asset_id=upload_id,
         org_id=user["org_id"],
         object_key=object_key,
+        db=db,
     )
 
     return {

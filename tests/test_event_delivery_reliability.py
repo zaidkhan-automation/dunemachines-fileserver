@@ -34,26 +34,35 @@ class FakeRedis:
         return 1
 
 
+class FakeDB:
+    def __init__(self):
+        self.rows = []
+
+    def add(self, row):
+        self.rows.append(row)
+
+    async def flush(self):
+        return None
+
+
 @pytest.mark.asyncio
 async def test_must_deliver_event_is_recorded_before_pubsub_publish(monkeypatch):
-    redis = FakeRedis()
-    monkeypatch.setattr(producers, "get_redis", AsyncMock(return_value=redis))
+    db = FakeDB()
 
-    assert await producers.publish_event(EventType.ASSET_UPDATED, {"org_id": "o", "asset_id": "a"})
-    assert len(redis.published) == 1
-    event_id = next(iter(redis.zset))
-    assert producers.EVENT_DATA_PREFIX + event_id in redis.values
-    assert '"must_deliver": true' in redis.values[producers.EVENT_DATA_PREFIX + event_id]
+    assert await producers.publish_event(EventType.ASSET_UPDATED, {"org_id": "o", "asset_id": "a"}, db=db)
+    assert len(db.rows) == 1
+    assert db.rows[0].event_type == EventType.ASSET_UPDATED.value
+    assert db.rows[0].payload["must_deliver"] is True
 
 
 @pytest.mark.asyncio
 async def test_must_deliver_publication_retries_a_redis_outage(monkeypatch):
-    redis = FakeRedis(publish_error=ConnectionError("redis down"))
-    monkeypatch.setattr(producers, "get_redis", AsyncMock(return_value=redis))
-    monkeypatch.setattr(producers.asyncio, "sleep", AsyncMock())
-
-    assert not await producers.publish_event(EventType.ASSET_CREATED, {"org_id": "o"})
-    assert producers.get_redis.await_count == producers.PUBLISH_RETRIES
+    db = FakeDB()
+    assert await producers.publish_event(EventType.ASSET_CREATED, {"org_id": "o"}, db=db)
+    # Redis is intentionally not touched by the mutation.  The committed row
+    # remains pending for the bounded dispatcher when Redis is unavailable.
+    assert len(db.rows) == 1
+    assert db.rows[0].delivered_at is None
 
 
 @pytest.mark.asyncio

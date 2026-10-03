@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
 
 _pool_monitor_task: asyncio.Task | None = None
 _event_consumer_task: asyncio.Task | None = None
+_outbox_dispatcher_task: asyncio.Task | None = None
 
 
 async def on_startup():
@@ -18,6 +19,9 @@ async def on_startup():
     await _init_storage()
     await _load_workers()
     await _start_event_consumer()
+    global _outbox_dispatcher_task
+    from app.events.producers import dispatch_outbox
+    _outbox_dispatcher_task = asyncio.create_task(dispatch_outbox())
     # Warm up embedding model in background — avoids first-request timeout
     asyncio.create_task(_warmup_models())
     global _pool_monitor_task
@@ -35,6 +39,13 @@ async def on_shutdown():
         _event_consumer_task.cancel()
         try:
             await _event_consumer_task
+        except asyncio.CancelledError:
+            pass
+    global _outbox_dispatcher_task
+    if _outbox_dispatcher_task:
+        _outbox_dispatcher_task.cancel()
+        try:
+            await _outbox_dispatcher_task
         except asyncio.CancelledError:
             pass
     from app.core.redis import close_redis

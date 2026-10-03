@@ -159,7 +159,7 @@ async def get_full_tree(
     except (ValueError, AttributeError):
         org_id = "00000000-0000-0000-0000-000000000001"
 
-    async def build_node(asset) -> Dict:
+    def build_node(asset) -> Dict:
         return {
             "id": str(asset.id),
             "name": asset.name,
@@ -171,33 +171,44 @@ async def get_full_tree(
             "children_truncated": False,
         }
 
-    async def walk(parent_id: Optional[str], depth: int) -> tuple[List[Dict], bool]:
+    # One bounded query replaces the previous one-query-per-folder walk.
+    # Tree depth/output bounds remain enforced while SQL round trips stay
+    # constant for a request.
+    from sqlalchemy import select, and_
+    from app.models.asset import Asset
+    filters = [Asset.organization_id == _uuid.UUID(org_id), Asset.deleted_at.is_(None)]
+    if project_id:
+        try:
+            filters.append(Asset.project_id == _uuid.UUID(project_id))
+        except (ValueError, AttributeError):
+            return {"id": None, "name": "root", "asset_type": "root", "children": [], "children_truncated": False}
+    all_result = await db.execute(select(Asset).where(and_(*filters)).order_by(Asset.created_at))
+    all_assets = list(all_result.scalars().all())
+    by_parent: Dict[Optional[str], List] = {}
+    for item in all_assets:
+        by_parent.setdefault(str(item.parent_id) if item.parent_id else None, []).append(item)
+
+    def walk(parent_id: Optional[str], depth: int) -> tuple[List[Dict], bool]:
         if depth > max_depth:
-            return [], False
-        items, total = await asset_repo.list(
-            db, org_id=org_id, project_id=project_id,
-            parent_id=parent_id,
-            parent_id_is_null=(parent_id is None),
-            limit=500,
-        )
-        truncated = total > len(items)
+            return [], bool(by_parent.get(parent_id))
+        items = by_parent.get(parent_id, [])
         nodes = []
-        for item in items:
-            node = await build_node(item)
+        for item in items[:500]:
+            node = build_node(item)
             if item.asset_type == "folder":
-                node["children"], node["children_truncated"] = await walk(str(item.id), depth + 1)
+                node["children"], node["children_truncated"] = walk(str(item.id), depth + 1)
             nodes.append(node)
-        return nodes, truncated
+        return nodes, len(items) > len(nodes)
 
     if root_id:
         root = await asset_repo.get_by_id(db, root_id, org_id)
         if not root:
             raise HTTPException(status_code=404, detail="root_id not found")
-        tree_root = await build_node(root)
-        tree_root["children"], tree_root["children_truncated"] = await walk(root_id, 1)
+        tree_root = build_node(root)
+        tree_root["children"], tree_root["children_truncated"] = walk(root_id, 1)
         return tree_root
     else:
-        children, truncated = await walk(None, 1)
+        children, truncated = walk(None, 1)
         return {
             "id": None,
             "name": "root",
@@ -361,4 +372,4 @@ async def delete_asset(
     await publish_event(EventType.ASSET_DELETED, {
         "asset_id": asset_id,
         "org_id": user["org_id"],
-    })
+    }, db=db)

@@ -87,7 +87,7 @@ async def create_folder(
         "asset_type": folder.asset_type,
         "parent_id": str(folder.parent_id) if folder.parent_id else None,
         "status": folder.status,
-    })
+    }, db=db)
 
     return _asset_to_folder_dict(folder)
 
@@ -161,6 +161,6 @@ async def delete_folder(
         "parent_id": str(folder.parent_id) if folder.parent_id else None,
         "recursive": recursive,
         "items_deleted": deleted_count,
-    })
+    }, db=db)
 
     return {"folder_id": folder_id, "deleted": True, "recursive": recursive, "items_deleted": deleted_count}

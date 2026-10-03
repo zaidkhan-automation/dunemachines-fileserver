@@ -55,6 +55,20 @@ class AssetRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_by_ids(self, db: AsyncSession, asset_ids: List[str], org_id: str) -> Dict[str, Asset]:
+        """Fetch a set of org-scoped assets in one query for GraphQL/search."""
+        try:
+            org_uuid = uuid.UUID(org_id)
+            ids = [uuid.UUID(value) for value in asset_ids]
+        except (ValueError, AttributeError, TypeError):
+            return {}
+        if not ids:
+            return {}
+        result = await db.execute(select(Asset).where(
+            Asset.id.in_(ids), Asset.organization_id == org_uuid, Asset.deleted_at.is_(None)
+        ))
+        return {str(asset.id): asset for asset in result.scalars().all()}
+
     async def list(
         self,
         db: AsyncSession,

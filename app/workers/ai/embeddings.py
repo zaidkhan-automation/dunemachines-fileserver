@@ -157,14 +157,14 @@ async def handle_upload_complete(payload: dict):
 
             # Update asset status to ready
             await asset_repo.update_status(db, asset_id, AssetStatus.READY)
-            await db.commit()
 
             from app.events.producers import publish_event
             await publish_event(EventType.ASSET_UPDATED, {
                 "asset_id": asset_id,
                 "org_id": org_id,
                 "status": "ready",
-            })
+            }, db=db)
+            await db.commit()
 
             # Request summary generation for text-bearing assets
             if text and len(text.strip()) > 50:
