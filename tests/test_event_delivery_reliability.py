@@ -42,7 +42,7 @@ async def test_must_deliver_event_is_recorded_before_pubsub_publish(monkeypatch)
     assert await producers.publish_event(EventType.ASSET_UPDATED, {"org_id": "o", "asset_id": "a"})
     assert len(redis.published) == 1
     event_id = next(iter(redis.zset))
-    assert event_id in redis.values
+    assert producers.EVENT_DATA_PREFIX + event_id in redis.values
     assert '"must_deliver": true' in redis.values[event_id]
 
 
