@@ -13,8 +13,9 @@ logger = logging.getLogger(__name__)
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
-    pool_size=20,
-    max_overflow=40,
+    pool_size=settings.DB_POOL_SIZE,
+    max_overflow=settings.DB_MAX_OVERFLOW,
+    pool_timeout=settings.DB_POOL_TIMEOUT,
     # Hygiene additions (2026-08 pool audit — live-measured connection count
     # was 15-17 total across all DBs sharing this Postgres instance, nowhere
     # near the 100 max_connections ceiling or even pool_size, so this is
@@ -24,8 +25,8 @@ engine = create_async_engine(
     # and replaced instead of surfacing as an OperationalError on the
     # caller's real query. pool_recycle forces connections older than an
     # hour to be replaced, ahead of any server-side max-lifetime setting.
-    pool_pre_ping=True,
-    pool_recycle=3600,
+    pool_pre_ping=settings.DB_POOL_PRE_PING,
+    pool_recycle=settings.DB_POOL_RECYCLE,
     # Keep bound parameter values (share-link tokens, user data) out of
     # exception text and SQL echo logs; tracebacks logged with exc_info
     # would otherwise include them.

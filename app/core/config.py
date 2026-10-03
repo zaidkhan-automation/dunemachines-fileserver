@@ -69,6 +69,15 @@ class Settings(BaseSettings):
     MAX_FILE_SIZE_MB: int = 500
     ALLOWED_MIME_TYPES: list = []
 
+    # Database pool budget.  These defaults are deliberately bounded per
+    # worker; production runs two workers, so the application can request at
+    # most 40 pooled/overflow connections rather than 120.
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_TIMEOUT: int = 30
+    DB_POOL_RECYCLE: int = 3600
+    DB_POOL_PRE_PING: bool = True
+
     # Mistral
     MISTRAL_API_KEY: str
     RATE_LIMIT_SEARCH: int = 60  # per minute

@@ -3,6 +3,7 @@ Event producers — publish events to Redis pub/sub.
 """
 import json
 import logging
+import uuid
 from datetime import datetime
 from typing import Any, Dict
 from app.core.redis import get_redis
@@ -16,6 +17,9 @@ async def publish_event(event_type: EventType, payload: Dict[str, Any], channel:
     try:
         redis = await get_redis()
         event = {
+            # Lets workers coordinate idempotent handling without changing
+            # the public event payload delivered to clients.
+            "event_id": uuid.uuid4().hex,
             "type": event_type.value,
             "payload": payload,
             "timestamp": datetime.utcnow().isoformat(),

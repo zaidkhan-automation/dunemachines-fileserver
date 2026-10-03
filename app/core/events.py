@@ -8,6 +8,7 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 _pool_monitor_task: asyncio.Task | None = None
+_event_consumer_task: asyncio.Task | None = None
 
 
 async def on_startup():
@@ -29,6 +30,13 @@ async def on_shutdown():
     logger.info("Shutting down services...")
     if _pool_monitor_task:
         _pool_monitor_task.cancel()
+    global _event_consumer_task
+    if _event_consumer_task:
+        _event_consumer_task.cancel()
+        try:
+            await _event_consumer_task
+        except asyncio.CancelledError:
+            pass
     from app.core.redis import close_redis
     await close_redis()
     from app.core.s3_client import close_s3_client
@@ -94,7 +102,8 @@ async def _start_event_consumer():
     """Start Redis event consumer in background."""
     try:
         from app.events.consumers import start_consumer
-        asyncio.create_task(start_consumer())
+        global _event_consumer_task
+        _event_consumer_task = asyncio.create_task(start_consumer())
         logger.info("Event consumer started ✅")
     except Exception as e:
         logger.warning(f"Event consumer failed: {e}")

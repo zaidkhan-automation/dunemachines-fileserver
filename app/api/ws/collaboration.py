@@ -28,6 +28,38 @@ class ConnectionManager:
         self.ws_users: Dict[WebSocket, dict] = {}
         # asset_id -> set of websockets (who is viewing this asset)
         self.asset_viewers: Dict[str, Set[WebSocket]] = {}
+        # Bounded per-connection queues isolate slow consumers from an
+        # organization's broadcast loop.
+        self._outbound: Dict[WebSocket, asyncio.Queue] = {}
+        self._senders: Dict[WebSocket, asyncio.Task] = {}
+        self.max_outbound = 100
+
+    async def _sender_loop(self, ws: WebSocket, queue: asyncio.Queue):
+        try:
+            while True:
+                message = await queue.get()
+                try:
+                    await asyncio.wait_for(ws.send_json(message), timeout=10)
+                finally:
+                    queue.task_done()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("WS sender stopped: %s", exc)
+            # Remove a client whose socket cannot drain; this keeps a timed
+            # out sender from leaving a dead queue in the manager.
+            await self.disconnect(ws)
+
+    async def send(self, ws: WebSocket, message: dict) -> bool:
+        queue = self._outbound.get(ws)
+        if queue is None:
+            return False
+        try:
+            queue.put_nowait(message)
+            return True
+        except asyncio.QueueFull:
+            logger.warning("Dropping WebSocket event for slow client (queue full)")
+            return False
 
     async def connect(self, ws: WebSocket, user: dict):
         await ws.accept()
@@ -37,11 +69,14 @@ class ConnectionManager:
             self.org_connections[org_id] = set()
         self.org_connections[org_id].add(ws)
         self.ws_users[ws] = user
+        queue = asyncio.Queue(maxsize=self.max_outbound)
+        self._outbound[ws] = queue
+        self._senders[ws] = asyncio.create_task(self._sender_loop(ws, queue))
 
         logger.info(f"WS connected: {user.get('email')} org={org_id} total={len(self.org_connections[org_id])}")
 
         # Send welcome
-        await ws.send_json({
+        await self.send(ws, {
             "type": "connected",
             "user_id": user["user_id"],
             "org_id": org_id,
@@ -58,6 +93,14 @@ class ConnectionManager:
 
     async def disconnect(self, ws: WebSocket):
         user = self.ws_users.pop(ws, {})
+        sender = self._senders.pop(ws, None)
+        self._outbound.pop(ws, None)
+        if sender and sender is not asyncio.current_task():
+            sender.cancel()
+            try:
+                await sender
+            except asyncio.CancelledError:
+                pass
         org_id = user.get("org_id", "")
 
         if org_id in self.org_connections:
@@ -86,7 +129,7 @@ class ConnectionManager:
             if ws == exclude:
                 continue
             try:
-                await ws.send_json(message)
+                await self.send(ws, message)
             except Exception:
                 dead.add(ws)
         for ws in dead:
@@ -99,7 +142,7 @@ class ConnectionManager:
             user = self.ws_users.get(ws, {})
             if user.get("user_id") == user_id:
                 try:
-                    await ws.send_json(message)
+                    await self.send(ws, message)
                 except Exception:
                     await self.disconnect(ws)
 
@@ -178,11 +221,11 @@ async def handle_message(ws: WebSocket, user: dict, data: dict):
     msg_type = data.get("type", "")
 
     if msg_type == "ping":
-        await ws.send_json({"type": "pong", "timestamp": datetime.utcnow().isoformat()})
+        await manager.send(ws, {"type": "pong", "timestamp": datetime.utcnow().isoformat()})
 
     elif msg_type == "presence.get":
         users = manager.get_online_users(user["org_id"])
-        await ws.send_json({"type": "presence.list", "users": users, "count": len(users)})
+        await manager.send(ws, {"type": "presence.list", "users": users, "count": len(users)})
 
     elif msg_type == "asset.watch":
         asset_id = data.get("asset_id")
@@ -190,13 +233,13 @@ async def handle_message(ws: WebSocket, user: dict, data: dict):
             if asset_id not in manager.asset_viewers:
                 manager.asset_viewers[asset_id] = set()
             manager.asset_viewers[asset_id].add(ws)
-            await ws.send_json({"type": "asset.watching", "asset_id": asset_id})
+            await manager.send(ws, {"type": "asset.watching", "asset_id": asset_id})
 
     elif msg_type == "asset.unwatch":
         asset_id = data.get("asset_id")
         if asset_id and asset_id in manager.asset_viewers:
             manager.asset_viewers[asset_id].discard(ws)
-            await ws.send_json({"type": "asset.unwatched", "asset_id": asset_id})
+            await manager.send(ws, {"type": "asset.unwatched", "asset_id": asset_id})
 
     elif msg_type == "message.broadcast":
         # Broadcast message to org
@@ -211,7 +254,7 @@ async def handle_message(ws: WebSocket, user: dict, data: dict):
             })
 
     else:
-        await ws.send_json({"type": "error", "message": f"Unknown message type: {msg_type}"})
+        await manager.send(ws, {"type": "error", "message": f"Unknown message type: {msg_type}"})
 
 
 # ── WebSocket Endpoint ────────────────────────────────────────────
@@ -258,7 +301,7 @@ async def websocket_endpoint(
                 data = json.loads(raw)
                 await handle_message(ws, user, data)
             except json.JSONDecodeError:
-                await ws.send_json({"type": "error", "message": "Invalid JSON"})
+                await manager.send(ws, {"type": "error", "message": "Invalid JSON"})
     except WebSocketDisconnect:
         pass
     except Exception as e:
@@ -295,7 +338,7 @@ async def _redis_listener(ws: WebSocket, user: dict):
                     "file.write",
                     "file.edit",
                 ] and payload.get("org_id") == user["org_id"]:
-                    await ws.send_json({
+                    await manager.send(ws, {
                         "type": event_type,
                         "payload": payload,
                         "timestamp": datetime.utcnow().isoformat(),
