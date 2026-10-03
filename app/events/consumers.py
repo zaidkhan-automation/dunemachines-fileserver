@@ -7,6 +7,7 @@ import asyncio
 import logging
 import hashlib
 import time
+import uuid
 from contextlib import suppress
 from app.core.redis import get_redis
 from app.events.event_types import EventType
@@ -72,7 +73,25 @@ async def start_consumer(channel: str = "fileserver:events"):
             await redis.delete(EVENT_DATA_PREFIX + event_id)
             await redis.delete(EVENT_ATTEMPT_PREFIX + event_id)
 
-    async def run_handler(handler, payload, event_id, handler_name, handler_count):
+    async def _heartbeat(lock_key: str, lock_value: str):
+        # Compare-and-expire is atomic: a late heartbeat cannot extend a
+        # lease that has expired and already been acquired by another worker.
+        script = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
+        while True:
+            await asyncio.sleep(EVENT_PROCESSING_SECONDS // 3)
+            try:
+                redis = await get_redis()
+                await redis.eval(script, 1, lock_key, lock_value, EVENT_PROCESSING_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Keep the durable record intact.  If Redis remains down the
+                # lease eventually expires and replay is bounded by the
+                # event ledger rather than losing the event.
+                logger.warning("MUST_DELIVER lock heartbeat unavailable: %s", exc)
+
+    async def run_handler(handler, payload, event_id, handler_name, handler_count, lock_key, lock_value):
+        heartbeat = asyncio.create_task(_heartbeat(lock_key, lock_value))
         try:
             await handler(payload)
             await finish_durable(event_id, handler_name, handler_count)
@@ -86,6 +105,10 @@ async def start_consumer(channel: str = "fileserver:events"):
                 redis = await get_redis()
                 await redis.zadd(EVENT_RETRY_ZSET, {event_id: 0})
             logger.exception("MUST_DELIVER handler failed event=%s handler=%s", event_id, handler_name)
+        finally:
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
 
     async def dispatch(event: dict):
         event_type = event.get("type")
@@ -113,13 +136,16 @@ async def start_consumer(channel: str = "fileserver:events"):
                 if await redis.sismember(EVENT_DONE_PREFIX + event_id, name):
                     continue
                 lock_key = f"fileserver:event:processing:{event_id}:{name}"
+                lock_value = uuid.uuid4().hex
                 try:
-                    won = await redis.set(lock_key, "1", nx=True, ex=EVENT_PROCESSING_SECONDS)
+                    won = await redis.set(lock_key, lock_value, nx=True, ex=EVENT_PROCESSING_SECONDS)
                 except Exception as exc:
                     logger.error("MUST_DELIVER lock unavailable; retaining event: %s", exc)
                     continue
                 if won:
-                    task = asyncio.create_task(run_handler(handler, payload, event_id, name, len(handlers)))
+                    task = asyncio.create_task(run_handler(
+                        handler, payload, event_id, name, len(handlers), lock_key, lock_value,
+                    ))
                     active.add(task)
                     task.add_done_callback(active.discard)
                     started += 1
