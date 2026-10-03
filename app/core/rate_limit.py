@@ -33,8 +33,9 @@ async def allow_redis_window(scope: str, key: str, limit: int, window_seconds: i
     """Atomically allow up to ``limit`` operations in a shared Redis window.
 
     WebSockets are outside SlowAPI's HTTP request lifecycle, so they use this
-    small Redis counter directly. A Redis outage fails open, matching the
-    availability behavior of the existing HTTP limiter's best-effort use.
+    small Redis counter directly. A Redis outage fails closed: otherwise a
+    dependency outage would remove the abuse control exactly when traffic is
+    least predictable.
     """
     from app.core.redis import get_redis
 
@@ -47,4 +48,4 @@ async def allow_redis_window(scope: str, key: str, limit: int, window_seconds: i
         return count <= limit
     except Exception as exc:
         logger.warning("Redis rate limit unavailable for %s: %s", scope, type(exc).__name__)
-        return True
+        return False

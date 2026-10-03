@@ -35,9 +35,9 @@ async def test_redis_window_is_shared_and_sets_ttl(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_redis_window_fails_open_when_redis_is_unavailable(monkeypatch):
+async def test_redis_window_fails_closed_when_redis_is_unavailable(monkeypatch):
     async def unavailable():
         raise ConnectionError("redis unavailable")
 
     monkeypatch.setattr("app.core.redis.get_redis", unavailable)
-    assert await allow_redis_window("ws-connect", "127.0.0.1", 1) is True
+    assert await allow_redis_window("ws-connect", "127.0.0.1", 1) is False
