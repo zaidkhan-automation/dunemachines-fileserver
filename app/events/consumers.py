@@ -6,6 +6,7 @@ import json
 import asyncio
 import logging
 import hashlib
+import time
 from contextlib import suppress
 from app.core.redis import get_redis
 from app.events.event_types import EventType
@@ -28,6 +29,14 @@ HANDLERS: dict[str, list] = {}
 MAX_PENDING_EVENTS = 100
 MAX_HANDLER_TASKS = 8
 EVENT_LOCK_SECONDS = 300
+EVENT_PROCESSING_SECONDS = 30
+EVENT_RETRY_ZSET = "fileserver:events:retry"
+EVENT_DATA_PREFIX = "fileserver:event:data:"
+EVENT_DONE_PREFIX = "fileserver:event:done:"
+EVENT_ATTEMPT_PREFIX = "fileserver:event:attempt:"
+EVENT_DEAD_LETTER = "fileserver:events:dead"
+MAX_EVENT_ATTEMPTS = 5
+RETRY_INTERVAL_SECONDS = 1
 
 
 def on_event(event_type: EventType):
@@ -53,6 +62,31 @@ async def start_consumer(channel: str = "fileserver:events"):
     pending: asyncio.Queue = asyncio.Queue(maxsize=MAX_PENDING_EVENTS)
     active: set[asyncio.Task] = set()
 
+    async def finish_durable(event_id: str, handler_name: str, handler_count: int):
+        redis = await get_redis()
+        done_key = EVENT_DONE_PREFIX + event_id
+        await redis.sadd(done_key, handler_name)
+        await redis.expire(done_key, 86400)
+        if await redis.scard(done_key) >= handler_count:
+            await redis.zrem(EVENT_RETRY_ZSET, event_id)
+            await redis.delete(EVENT_DATA_PREFIX + event_id)
+            await redis.delete(EVENT_ATTEMPT_PREFIX + event_id)
+
+    async def run_handler(handler, payload, event_id, handler_name, handler_count):
+        try:
+            await handler(payload)
+            await finish_durable(event_id, handler_name, handler_count)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Leave the replay record in place.  The short processing lock
+            # expires after a crash; an explicit retry is scheduled here for
+            # normal failures.
+            with suppress(Exception):
+                redis = await get_redis()
+                await redis.zadd(EVENT_RETRY_ZSET, {event_id: 0})
+            logger.exception("MUST_DELIVER handler failed event=%s handler=%s", event_id, handler_name)
+
     async def dispatch(event: dict):
         event_type = event.get("type")
         payload = event.get("payload", {})
@@ -69,9 +103,27 @@ async def start_consumer(channel: str = "fileserver:events"):
             ).encode()
             event_id = hashlib.sha256(raw).hexdigest()
 
+        handlers = HANDLERS.get(event_type, [])
         redis = await get_redis()
-        for handler in HANDLERS.get(event_type, []):
+        durable = bool(event.get("must_deliver"))
+        started = 0
+        for handler in handlers:
             name = f"{handler.__module__}.{handler.__qualname__}"
+            if durable:
+                if await redis.sismember(EVENT_DONE_PREFIX + event_id, name):
+                    continue
+                lock_key = f"fileserver:event:processing:{event_id}:{name}"
+                try:
+                    won = await redis.set(lock_key, "1", nx=True, ex=EVENT_PROCESSING_SECONDS)
+                except Exception as exc:
+                    logger.error("MUST_DELIVER lock unavailable; retaining event: %s", exc)
+                    continue
+                if won:
+                    task = asyncio.create_task(run_handler(handler, payload, event_id, name, len(handlers)))
+                    active.add(task)
+                    task.add_done_callback(active.discard)
+                    started += 1
+                continue
             lock_key = f"fileserver:event:{event_id}:{name}"
             try:
                 won = await redis.set(lock_key, "1", nx=True, ex=EVENT_LOCK_SECONDS)
@@ -86,6 +138,45 @@ async def start_consumer(channel: str = "fileserver:events"):
                 task = asyncio.create_task(handler(payload))
                 active.add(task)
                 task.add_done_callback(active.discard)
+                started += 1
+        return started
+
+    async def retry_durable_events():
+        """Replay due durable events; the zset survives Pub/Sub disconnects."""
+        while True:
+            try:
+                redis = await get_redis()
+                now = time.time()
+                ids = await redis.zrangebyscore(EVENT_RETRY_ZSET, 0, now, start=0, num=MAX_PENDING_EVENTS)
+                for event_id in ids:
+                    raw = await redis.get(EVENT_DATA_PREFIX + event_id)
+                    if not raw:
+                        await redis.zrem(EVENT_RETRY_ZSET, event_id)
+                        continue
+                    try:
+                        event = json.loads(raw)
+                    except (TypeError, ValueError):
+                        await redis.zrem(EVENT_RETRY_ZSET, event_id)
+                        continue
+                    attempts_raw = await redis.get(EVENT_ATTEMPT_PREFIX + event_id)
+                    attempts = int(attempts_raw or 0)
+                    if attempts >= MAX_EVENT_ATTEMPTS:
+                        await redis.zrem(EVENT_RETRY_ZSET, event_id)
+                        await redis.rpush(EVENT_DEAD_LETTER, raw)
+                        logger.error("MUST_DELIVER retries exhausted event=%s", event_id)
+                        continue
+                    # Give the handler time to finish before another worker
+                    # scans the same durable record.  A failed handler puts
+                    # the event back at score 0 immediately.
+                    await redis.zadd(EVENT_RETRY_ZSET, {event_id: now + RETRY_INTERVAL_SECONDS})
+                    started = await dispatch(event)
+                    if started:
+                        await redis.incr(EVENT_ATTEMPT_PREFIX + event_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("MUST_DELIVER retry scan unavailable: %s", exc)
+            await asyncio.sleep(RETRY_INTERVAL_SECONDS)
 
     async def dispatcher():
         while True:
@@ -101,6 +192,7 @@ async def start_consumer(channel: str = "fileserver:events"):
                 pending.task_done()
 
     dispatcher_task = asyncio.create_task(dispatcher())
+    retry_task = asyncio.create_task(retry_durable_events())
 
     try:
         while True:
@@ -138,8 +230,11 @@ async def start_consumer(channel: str = "fileserver:events"):
                         await pubsub.aclose()
     finally:
         dispatcher_task.cancel()
+        retry_task.cancel()
         with suppress(asyncio.CancelledError):
             await dispatcher_task
+        with suppress(asyncio.CancelledError):
+            await retry_task
         for task in list(active):
             task.cancel()
         if active:
