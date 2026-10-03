@@ -13,6 +13,8 @@ from datetime import datetime
 from typing import Dict, Set, Optional
 from fastapi import WebSocket, WebSocketDisconnect, APIRouter, Query
 from app.core.security import decode_token, decode_duniverse_token, resolve_identity, DEFAULT_BRIDGED_ROLES
+from app.core.config import settings
+from app.core.rate_limit import allow_redis_window
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -219,6 +221,15 @@ async def authenticate_ws(token: str) -> Optional[dict]:
 
 async def handle_message(ws: WebSocket, user: dict, data: dict):
     """Handle incoming WebSocket messages."""
+    # A connected client can otherwise turn the socket into an unbounded
+    # Redis/broadcast work queue. Key by authenticated user where available,
+    # keeping the limit shared across that user's connections/workers.
+    message_key = str(user.get("user_id") or getattr(getattr(ws, "client", None), "host", "unknown"))
+    if not await allow_redis_window(
+        "ws-message", message_key, settings.RATE_LIMIT_WS_MESSAGES
+    ):
+        await manager.send(ws, {"type": "error", "message": "Rate limit exceeded"})
+        return
     msg_type = data.get("type", "")
 
     if msg_type == "ping":
@@ -283,6 +294,15 @@ async def websocket_endpoint(
     - message.received
     - notification
     """
+    client_host = getattr(getattr(ws, "client", None), "host", "unknown")
+    if not await allow_redis_window(
+        "ws-connect", str(client_host), settings.RATE_LIMIT_WS_CONNECTIONS
+    ):
+        await ws.accept()
+        await ws.send_json({"type": "error", "message": "Rate limit exceeded"})
+        await ws.close(code=1013)
+        return
+
     user = await authenticate_ws(token)
     if not user:
         await ws.accept()

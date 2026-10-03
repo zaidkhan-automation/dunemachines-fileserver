@@ -22,5 +22,29 @@ package) and needs no additional dependency.
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from app.core.config import settings
+import logging
+
+logger = logging.getLogger(__name__)
 
 limiter = Limiter(key_func=get_remote_address, storage_uri=settings.REDIS_URL)
+
+
+async def allow_redis_window(scope: str, key: str, limit: int, window_seconds: int = 60) -> bool:
+    """Atomically allow up to ``limit`` operations in a shared Redis window.
+
+    WebSockets are outside SlowAPI's HTTP request lifecycle, so they use this
+    small Redis counter directly. A Redis outage fails open, matching the
+    availability behavior of the existing HTTP limiter's best-effort use.
+    """
+    from app.core.redis import get_redis
+
+    redis_key = f"fileserver:rate:{scope}:{key}"
+    try:
+        redis = await get_redis()
+        count = await redis.incr(redis_key)
+        if count == 1:
+            await redis.expire(redis_key, window_seconds)
+        return count <= limit
+    except Exception as exc:
+        logger.warning("Redis rate limit unavailable for %s: %s", scope, type(exc).__name__)
+        return True

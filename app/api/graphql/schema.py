@@ -11,6 +11,7 @@ from typing import List, Optional
 from datetime import datetime
 
 from app.core.config import settings
+from app.core.rate_limit import limiter
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +356,7 @@ async def get_context(request):
 
 from fastapi import Request
 
+@limiter.limit(f"{settings.RATE_LIMIT_GRAPHQL}/minute")
 async def get_graphql_context(request: Request):
     return await get_context(request)
 

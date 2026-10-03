@@ -11,6 +11,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.encoders import jsonable_encoder
+from sqlalchemy import text
 
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -128,6 +129,30 @@ async def health():
         "service": settings.APP_NAME,
         "version": settings.VERSION,
     }
+
+
+@app.get("/ready", tags=["system"])
+async def readiness():
+    """Report whether dependencies needed to serve files are reachable."""
+    checks = {}
+    try:
+        from app.core.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+        checks["database"] = "ok"
+    except Exception as exc:
+        logger.warning("Readiness database check failed: %s", type(exc).__name__)
+        checks["database"] = "unavailable"
+    try:
+        from app.core.redis import get_redis
+        redis = await get_redis()
+        await redis.ping()
+        checks["redis"] = "ok"
+    except Exception as exc:
+        logger.warning("Readiness Redis check failed: %s", type(exc).__name__)
+        checks["redis"] = "unavailable"
+    ready = all(value == "ok" for value in checks.values())
+    return JSONResponse(status_code=200 if ready else 503, content={"status": "ready" if ready else "not_ready", "checks": checks})
 
 
 @app.get("/info", tags=["system"])

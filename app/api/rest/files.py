@@ -11,6 +11,8 @@ from app.repositories.asset_repo import asset_repo
 from app.services.search.search_service import search_service, SearchMode
 from app.events.producers import publish_event
 from app.events.event_types import EventType
+from app.core.rate_limit import limiter
+from app.core.config import settings
 from pydantic import BaseModel as _BaseModel
 
 router = APIRouter(prefix="/assets", tags=["assets"])
@@ -35,6 +37,7 @@ def _asset_to_dict(asset) -> Dict:
 
 
 @router.get("/search")
+@limiter.limit(f"{settings.RATE_LIMIT_SEARCH}/minute")
 async def search_assets(
     request: Request,
     q: str = Query(..., min_length=1),
@@ -218,7 +221,9 @@ async def get_asset(
 
 
 @router.get("/{asset_id}/content")
+@limiter.limit(f"{settings.RATE_LIMIT_CONTENT}/minute")
 async def get_asset_content(
+    request: Request,
     asset_id: str,
     db: AsyncSession = Depends(get_db),
     user: Dict = Depends(get_current_user),

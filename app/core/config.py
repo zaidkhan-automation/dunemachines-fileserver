@@ -82,6 +82,12 @@ class Settings(BaseSettings):
     MISTRAL_API_KEY: str
     RATE_LIMIT_SEARCH: int = 60  # per minute
     RATE_LIMIT_UPLOAD: int = 20  # per minute
+    # Expensive read paths. These remain generous enough for the web client
+    # while keeping a single caller from exhausting DB/object-store workers.
+    RATE_LIMIT_CONTENT: int = 120  # per minute
+    RATE_LIMIT_GRAPHQL: int = 120  # per minute
+    RATE_LIMIT_WS_CONNECTIONS: int = 30  # per minute per IP
+    RATE_LIMIT_WS_MESSAGES: int = 300  # per minute per connection/user
 
     # GitHub App
     GITHUB_APP_ID: str = "3765696"
