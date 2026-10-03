@@ -1,5 +1,9 @@
 import asyncio
 import logging
+from pathlib import Path
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from app.core.config import settings
@@ -48,9 +52,49 @@ async def get_db():
         finally:
             await session.close()
 
-async def init_db():
+async def create_test_schema():
+    """Create ORM tables for explicitly disposable test databases only.
+
+    Production startup must use Alembic.  Keeping this helper makes the
+    service-layer test fixtures and local experiments explicit without
+    allowing application startup to silently repair a production schema.
+    """
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+
+def _migration_heads() -> set[str]:
+    migrations_dir = Path(__file__).resolve().parents[2] / "migrations"
+    config = Config()
+    config.set_main_option("script_location", str(migrations_dir))
+    return set(ScriptDirectory.from_config(config).get_heads())
+
+
+async def verify_schema() -> str:
+    """Verify that Alembic has established the current schema before serving.
+
+    This is intentionally read-only.  Missing, empty, branched, or outdated
+    version state fails startup instead of falling back to ``create_all``.
+    """
+    expected_heads = _migration_heads()
+    async with engine.connect() as conn:
+        try:
+            rows = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalars().all()
+        except Exception as exc:
+            raise RuntimeError(
+                "Alembic schema check failed: alembic_version is missing or unreadable; "
+                "run the approved migrations before starting fileserver"
+            ) from exc
+    actual = set(rows)
+    if actual != expected_heads:
+        raise RuntimeError(
+            f"Alembic schema check failed: database revisions {sorted(actual)!r} "
+            f"do not match migration heads {sorted(expected_heads)!r}; "
+            "run the approved migrations before starting fileserver"
+        )
+    if len(rows) != 1:
+        raise RuntimeError("Alembic schema check failed: expected exactly one migration head")
+    return rows[0]
 
 
 _POOL_LOG_INTERVAL_SECONDS = 300  # 5 min — cheap, in-process pool.status(), no DB round trip

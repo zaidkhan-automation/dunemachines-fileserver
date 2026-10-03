@@ -37,12 +37,9 @@ async def on_shutdown():
 
 
 async def _init_database():
-    try:
-        from app.core.database import init_db
-        await init_db()
-        logger.info("Database initialized ✅")
-    except Exception as e:
-        logger.error(f"Database init failed: {e}")
+    from app.core.database import verify_schema
+    revision = await verify_schema()
+    logger.info("Database schema verified at Alembic revision %s", revision)
 
 
 async def _init_redis():

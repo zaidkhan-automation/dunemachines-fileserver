@@ -219,14 +219,7 @@ async def complete_upload(
     # Verify actual object checksum matches what client claims
     if req.checksum:
         try:
-            import hashlib
-            from app.core.config import settings
-            from app.core.s3_client import get_s3_client
-            s3 = get_s3_client()
-            response = await s3.get_object(Bucket=settings.STORAGE_BUCKET, Key=object_key)
-            content = await response["Body"].read()
-            actual_checksum = hashlib.sha256(content).hexdigest()
-            if actual_checksum != req.checksum:
+            if not await upload_service.verify_checksum(object_key, req.checksum):
                 raise HTTPException(
                     status_code=422,
                     detail=f"Checksum mismatch — file may be corrupted during upload"

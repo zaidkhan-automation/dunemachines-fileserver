@@ -9,6 +9,8 @@ Flow:
 """
 import logging
 import uuid
+import hashlib
+import inspect
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -39,6 +41,7 @@ DANGEROUS_RENDER_MIME_TYPES = frozenset({
 })
 
 _SNIFF_BYTES = 4096  # enough for libmagic's signature matching; never the whole file
+_CHECKSUM_CHUNK_BYTES = 1024 * 1024  # bounded memory during verification
 
 # Defensive bounds on presigned-URL lifetime — no caller passes a value
 # outside this range today (both call sites use the 3600s default), but
@@ -201,6 +204,26 @@ class UploadService:
             return True
         except Exception:
             return False
+
+    async def verify_checksum(self, object_key: str, expected_checksum: str) -> bool:
+        """Hash an uploaded object incrementally without buffering it all."""
+        s3 = get_s3_client()
+        response = await s3.get_object(Bucket=self.bucket, Key=object_key)
+        body = response["Body"]
+        digest = hashlib.sha256()
+        try:
+            while True:
+                chunk = await body.read(_CHECKSUM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        finally:
+            close = getattr(body, "close", None)
+            if close:
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+        return digest.hexdigest() == expected_checksum
 
     def _detect_asset_type(self, mime_type: str, filename: str) -> str:
         mime = mime_type.lower()
