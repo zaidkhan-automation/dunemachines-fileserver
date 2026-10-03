@@ -298,7 +298,8 @@ async def get_context(request):
         try:
             from app.core.security import decode_token, resolve_identity, DEFAULT_BRIDGED_ROLES
             payload = decode_token(token)
-            identity = await resolve_identity(payload)
+            trust_claims = payload.get("issuer") == "fileserver"
+            identity = await resolve_identity(payload, trust_claims=trust_claims)
             user = {
                 "user_id": identity["user_id"],
                 "org_id": identity["org_id"],
@@ -309,7 +310,7 @@ async def get_context(request):
                 # permissions, worse than the REST DEFAULT_BRIDGED_ROLES path.
                 # Falls through to the same live org-role lookup / blanket
                 # default get_current_user uses (see app/core/security.py).
-                "roles": payload.get("roles") or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+                "roles": (payload.get("roles") if trust_claims else None) or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
             }
         except Exception as native_exc:
             # Expected on every Duniverse-bridged token (wrong secret for
@@ -323,7 +324,7 @@ async def get_context(request):
             try:
                 from app.core.security import decode_duniverse_token, resolve_identity, DEFAULT_BRIDGED_ROLES
                 payload = decode_duniverse_token(token)
-                identity = await resolve_identity(payload)
+                identity = await resolve_identity(payload, trust_claims=False)
                 user = {
                     "user_id": identity["user_id"],
                     "org_id": identity["org_id"],
@@ -334,7 +335,7 @@ async def get_context(request):
                 # permissions, worse than the REST DEFAULT_BRIDGED_ROLES path.
                 # Falls through to the same live org-role lookup / blanket
                 # default get_current_user uses (see app/core/security.py).
-                "roles": payload.get("roles") or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+                    "roles": identity.get("roles") or DEFAULT_BRIDGED_ROLES,
                 }
             except Exception as duniverse_exc:
                 # Both token types failed — client-visible behavior is

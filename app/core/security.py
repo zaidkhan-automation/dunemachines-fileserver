@@ -13,12 +13,9 @@ from app.core.config import settings
 security = HTTPBearer()
 
 # Tokens bridged in from Duniverse (native login, no fileserver RBAC concept
-# of their own) never carry a roles claim. get_current_user's first choice is
-# a live lookup of the user's real organization_members role (resolve_identity
-# -> get_org_role, Step 3) — this is now only the last-resort fallback for
-# when that lookup can't run at all (no numeric uid on the token, or no
-# omnius_db organization membership found), matching the implicit full trust
-# previously granted unconditionally to any authenticated bridged user.
+# of their own) never carry a roles claim. Bridged requests receive the
+# live organization_members role; if authoritative identity or membership
+# cannot be resolved, authentication fails closed.
 DEFAULT_BRIDGED_ROLES = ["editor"]
 
 # Duniverse-bridged tokens carry a username in `sub` and no org_id claim at
@@ -47,7 +44,7 @@ _ORG_ROLE_TO_FILESERVER_ROLE = {
 }
 
 
-async def resolve_identity(payload: Dict[str, Any], trust_claims: bool = True) -> Dict[str, Any]:
+async def resolve_identity(payload: Dict[str, Any], trust_claims: bool = False) -> Dict[str, Any]:
     """Derive a stable (user_id, org_id, roles) triple from a decoded
     JWT payload.
 
@@ -55,13 +52,13 @@ async def resolve_identity(payload: Dict[str, Any], trust_claims: bool = True) -
     Non-UUID subs (Duniverse username bridge) get a per-username UUID
     instead of collapsing onto a shared constant.
 
-    org_id resolution order: a live lookup against omnius_db's
+    Bridged org_id comes only from a live lookup against omnius_db's
     user_active_org (by the token's numeric "uid" claim, or its numeric
     "sub" for dunemachines_backend-minted agent tokens) — so a user
     switching org takes effect on their very next request, no new token
-    needed — then, ONLY when trust_claims is True, the token's own
-    org_id claim as a fail-open fallback for when that lookup can't
-    reach omnius_db, then per-sub derivation.
+    needed. The token's org_id claim is accepted only for explicitly
+    self-issued file-server tokens; unavailable or mismatched authority
+    rejects a bridged token.
 
     trust_claims must be False for any token whose issuer claim marks it
     as bridged-in from another service (currently "omnius_backend" —
@@ -70,15 +67,13 @@ async def resolve_identity(payload: Dict[str, Any], trust_claims: bool = True) -
     are computed honestly by the minting side, but the raw JWT bytes
     alone can't prove that once a secret is shared across services — so
     for those tokens org_id must come only from the live DB lookup (or
-    its safe per-user derivation), never from the claim itself. See
+    never from the claim itself. See
     get_current_user for the roles-claim half of this same rule.
 
     roles: a live lookup against omnius_db's organization_members for
     the same (numeric_uid, org_id) pair, mapped through
-    _ORG_ROLE_TO_FILESERVER_ROLE. None when the lookup can't run (no
-    numeric_uid, org_id never resolved to a real membership, or a DB
-    problem) — get_current_user falls back to DEFAULT_BRIDGED_ROLES in
-    that case, same as before this existed.
+    _ORG_ROLE_TO_FILESERVER_ROLE. A bridged token is rejected when the
+    lookup cannot prove membership.
     """
     sub = str(payload.get("sub") or payload.get("user_id") or "")
 
@@ -91,24 +86,33 @@ async def resolve_identity(payload: Dict[str, Any], trust_claims: bool = True) -
     numeric_uid = payload.get("uid")
     if numeric_uid is None and sub.isdigit():
         numeric_uid = sub
-    org_id = None
-    if numeric_uid is not None:
+    if trust_claims:
+        org_id = payload.get("org_id") or (
+            str(uuid.uuid5(_BRIDGED_ORG_NAMESPACE, sub)) if sub else "00000000-0000-0000-0000-000000000001"
+        )
+    else:
+        if numeric_uid is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authoritative identity unavailable")
+        try:
+            numeric_uid = int(numeric_uid)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authoritative identity")
         from app.core.omnius_client import get_active_org_id
-        org_id = await get_active_org_id(int(numeric_uid))
-
-    claimed_org_id = payload.get("org_id") if trust_claims else None
-    org_id = org_id or claimed_org_id or (
-        str(uuid.uuid5(_BRIDGED_ORG_NAMESPACE, sub)) if sub else "00000000-0000-0000-0000-000000000001"
-    )
+        org_id = await get_active_org_id(numeric_uid)
+        if not org_id:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authoritative identity unavailable")
+        claimed_org_id = payload.get("org_id")
+        if claimed_org_id is not None and str(claimed_org_id) != str(org_id):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Organization identity mismatch")
 
     roles = None
-    if numeric_uid is not None:
+    if numeric_uid is not None and not trust_claims:
         from app.core.omnius_client import get_org_role
         org_role = await get_org_role(int(numeric_uid), org_id)
-        if org_role is not None:
-            mapped = _ORG_ROLE_TO_FILESERVER_ROLE.get(org_role)
-            if mapped is not None:
-                roles = [mapped]
+        mapped = _ORG_ROLE_TO_FILESERVER_ROLE.get(org_role)
+        if mapped is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authoritative membership unavailable")
+        roles = [mapped]
 
     return {"user_id": user_id, "org_id": org_id, "roles": roles}
 

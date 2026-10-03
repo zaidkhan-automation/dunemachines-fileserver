@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, patch
 
 import jwt as pyjwt
 import pytest
+from fastapi import HTTPException
 
 from app.core.config import settings
 from app.core.security import create_access_token, get_current_user
@@ -63,11 +64,9 @@ async def test_forged_bridged_token_ignores_roles_and_org_id_claims():
 
     with patch("app.core.omnius_client.get_active_org_id", new=AsyncMock(return_value=None)), \
          patch("app.core.omnius_client.get_org_role", new=AsyncMock(return_value=None)):
-        user = await get_current_user(_Creds(token))
-
-    assert user["roles"] != ["owner"], "forged owner role claim must not be trusted for a bridged token"
-    assert user["org_id"] != FORGED_ORG_ID, "forged org_id claim must not be trusted for a bridged token"
-    assert user["roles"] == ["editor"]  # DEFAULT_BRIDGED_ROLES fallback
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(_Creds(token))
+    assert exc.value.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -89,11 +88,23 @@ async def test_forged_token_with_no_issuer_claim_is_also_untrusted():
 
     with patch("app.core.omnius_client.get_active_org_id", new=AsyncMock(return_value=None)), \
          patch("app.core.omnius_client.get_org_role", new=AsyncMock(return_value=None)):
-        user = await get_current_user(_Creds(token))
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(_Creds(token))
+    assert exc.value.status_code == 401
 
-    assert user["roles"] != ["owner"]
-    assert user["org_id"] != FORGED_ORG_ID
-    assert user["roles"] == ["editor"]
+
+@pytest.mark.asyncio
+async def test_bridged_token_rejects_org_claim_mismatch():
+    token = _mint_raw({
+        "sub": "78996", "uid": 78996, "issuer": "omnius_backend",
+        "org_id": FORGED_ORG_ID,
+    })
+    active_org_id = "11111111-1111-1111-1111-111111111111"
+    with patch("app.core.omnius_client.get_active_org_id", new=AsyncMock(return_value=active_org_id)), \
+         patch("app.core.omnius_client.get_org_role", new=AsyncMock(return_value="editor")):
+        with pytest.raises(HTTPException) as exc:
+            await get_current_user(_Creds(token))
+    assert exc.value.status_code == 401
 
 
 @pytest.mark.asyncio

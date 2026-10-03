@@ -184,7 +184,8 @@ async def authenticate_ws(token: str) -> Optional[dict]:
         return None
     try:
         payload = decode_token(token)
-        identity = await resolve_identity(payload)
+        trust_claims = payload.get("issuer") == "fileserver"
+        identity = await resolve_identity(payload, trust_claims=trust_claims)
         return {
             "user_id": identity["user_id"],
             "org_id": identity["org_id"],
@@ -193,13 +194,13 @@ async def authenticate_ws(token: str) -> Optional[dict]:
         # token (no roles claim) landed here with roles=[], zero permissions.
         # Falls through to resolve_identity's live org-role lookup, then the
         # same blanket default get_current_user uses.
-        "roles": payload.get("roles") or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+        "roles": (payload.get("roles") if trust_claims else None) or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
         }
     except Exception:
         pass
     try:
         payload = decode_duniverse_token(token)
-        identity = await resolve_identity(payload)
+        identity = await resolve_identity(payload, trust_claims=False)
         return {
             "user_id": identity["user_id"],
             "org_id": identity["org_id"],
@@ -208,7 +209,7 @@ async def authenticate_ws(token: str) -> Optional[dict]:
         # token (no roles claim) landed here with roles=[], zero permissions.
         # Falls through to resolve_identity's live org-role lookup, then the
         # same blanket default get_current_user uses.
-        "roles": payload.get("roles") or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+        "roles": identity.get("roles") or DEFAULT_BRIDGED_ROLES,
         }
     except Exception:
         return None

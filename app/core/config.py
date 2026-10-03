@@ -12,8 +12,8 @@ class Settings(BaseSettings):
     DATABASE_URL: str
 
     # omnius_db (dunemachines_backend) — read-only, live org_id resolution.
-    # Optional: resolve_identity() fails open to the token's org_id claim
-    # (or per-user derivation) when unset or unreachable.
+    # Required for bridged-token authentication. Native fileserver tokens
+    # (issuer=fileserver) do not use this lookup.
     OMNIUS_DB_URL: Optional[str] = None
 
     # Redis

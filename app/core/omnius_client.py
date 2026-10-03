@@ -6,9 +6,8 @@ primary org_id source now (see resolve_identity in security.py) — the
 org_id claim on the token, if any, is only a fail-open fallback for
 when this lookup can't reach omnius_db.
 
-Fails open: any problem reaching omnius_db must never block auth, it
-just means resolve_identity falls back to the token's own org_id claim
-(if present) or its uuid5 derivation, exactly as before this existed.
+Bridged authentication fails closed when this authoritative lookup or the
+corresponding membership lookup is unavailable.
 
 Short TTL cache bounds both the staleness window and the query volume
 — every authenticated request would otherwise hit omnius_db, and a
@@ -63,7 +62,7 @@ async def _get_pool() -> Optional[asyncpg.Pool]:
         )
         return _pool
     except Exception as e:
-        logger.warning(f"omnius_db pool init failed, falling back to token org_id claim: {e}")
+        logger.warning(f"omnius_db pool init failed; bridged authentication will fail closed: {e}")
         _last_fail_ts = time.monotonic()
         return None
 
