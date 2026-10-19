@@ -22,6 +22,10 @@ engine = create_async_engine(
     # hour to be replaced, ahead of any server-side max-lifetime setting.
     pool_pre_ping=True,
     pool_recycle=3600,
+    # Keep bound parameter values (share-link tokens, user data) out of
+    # exception text and SQL echo logs; tracebacks logged with exc_info
+    # would otherwise include them.
+    hide_parameters=True,
 )
 
 AsyncSessionLocal = async_sessionmaker(
