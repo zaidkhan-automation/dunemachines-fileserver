@@ -12,14 +12,23 @@ logger.
 """
 import re
 
-_TOKEN_RE = re.compile(r"([?&]token=)[^&\s\"]+")
+_TOKEN_RE = re.compile(
+    r"([?&](?:token|access_token|jwt|authorization|api_key|signature)=)[^&\s\"]+",
+    re.IGNORECASE,
+)
+
+
+def redact_text(value: str) -> str:
+    return _TOKEN_RE.sub(r"\1<redacted>", value)
 
 
 class RedactTokenFilter:
     def filter(self, record):
+        if isinstance(record.msg, str):
+            record.msg = redact_text(record.msg)
         if record.args:
             record.args = tuple(
-                _TOKEN_RE.sub(r"\1<redacted>", arg) if isinstance(arg, str) else arg
+                redact_text(arg) if isinstance(arg, str) else arg
                 for arg in record.args
             )
         return True

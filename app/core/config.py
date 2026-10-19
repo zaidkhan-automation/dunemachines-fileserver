@@ -57,6 +57,14 @@ class Settings(BaseSettings):
     # the web app).
     PUBLIC_APP_URL: str = "https://app.dunemachines.com"
 
+    # Browser origins permitted to use credentialed API requests. Keep this
+    # explicit: an empty value means no browser origins, and wildcards are
+    # rejected because they cannot be combined safely with credentials.
+    CORS_ALLOWED_ORIGINS: str = (
+        "https://dunemachines.com,https://www.dunemachines.com,"
+        "https://app.dunemachines.com,http://localhost:5173,http://localhost:4173"
+    )
+
     # File limits
     MAX_FILE_SIZE_MB: int = 500
     ALLOWED_MIME_TYPES: list = []
@@ -83,6 +91,32 @@ class Settings(BaseSettings):
                 return f.read()
         except FileNotFoundError:
             return self.GITHUB_APP_PRIVATE_KEY
+
+    @property
+    def cors_allowed_origins(self) -> list[str]:
+        """Return validated explicit browser origins from configuration."""
+        from urllib.parse import urlsplit
+
+        origins = []
+        for raw in self.CORS_ALLOWED_ORIGINS.split(","):
+            origin = raw.strip().rstrip("/")
+            if not origin:
+                continue
+            parsed = urlsplit(origin)
+            if (
+                origin == "*"
+                or parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or parsed.username
+                or parsed.password
+            ):
+                raise ValueError("CORS_ALLOWED_ORIGINS must contain explicit HTTP(S) origins")
+            if origin not in origins:
+                origins.append(origin)
+        return origins
 
 def qdrant_requires_api_key(qdrant_url: str) -> bool:
     """True if `qdrant_url` isn't one of the addresses treated as safe to
