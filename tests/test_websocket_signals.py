@@ -53,7 +53,12 @@ def _reset_redis_client():
 
 async def _publish(event_type: EventType, payload: dict):
     _reset_redis_client()
-    await publish_event(event_type, payload)
+    # These tests exercise Redis pub/sub -> WS fan-out directly, not the
+    # transactional outbox (REL-011; covered by its own tests). Without
+    # must_deliver=False, publish_event requires a `db` session for
+    # must-deliver event types and otherwise returns False without
+    # publishing anything — leaving the waiting WS client to hang forever.
+    await publish_event(event_type, payload, must_deliver=False)
     if redis_module._redis_client is not None:
         try:
             await redis_module._redis_client.close()

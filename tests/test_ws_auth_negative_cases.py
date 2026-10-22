@@ -7,12 +7,20 @@ lookup (confirmed by reading it: `if not token: return None` short-
 circuits immediately; a bad-signature token raises inside decode_token/
 decode_duniverse_token before resolve_identity is called) — so, same as
 tests/test_websocket_signals.py's own TestClient(app)-without-lifespan
-convention, no real DB/Redis dependency is needed for these three cases.
+convention, no real DB dependency is needed for these three cases.
+
+SEC-007 added a Redis-backed connect-rate-limit check (allow_redis_window)
+ahead of auth in websocket_endpoint, so every connect here now touches
+Redis too. Same per-loop caveat test_websocket_signals.py documents: with
+no lifespan, each websocket_connect() gets its own event loop, and
+app.core.redis.get_redis()'s single cached client can't follow that —
+reset it immediately before every connect, same as that file.
 """
 import jwt as pyjwt
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import app.core.redis as redis_module
 from main import app
 from app.core.config import settings
 from app.core.security import create_access_token
@@ -21,6 +29,7 @@ client = TestClient(app)
 
 
 def _expect_rejected(token_query: str):
+    redis_module._redis_client = None
     with client.websocket_connect(f"/ws{token_query}") as ws:
         msg = ws.receive_json()
         assert msg["type"] == "error"
@@ -72,6 +81,7 @@ def test_valid_native_token_is_accepted_not_rejected():
     actually discriminating pass vs. fail, not just always matching a
     close event regardless of token validity."""
     import uuid
+    redis_module._redis_client = None
     token = create_access_token({"sub": str(uuid.uuid4()), "org_id": str(uuid.uuid4()), "roles": ["editor"]})
     with client.websocket_connect(f"/ws?token={token}") as ws:
         connected = ws.receive_json()

@@ -14,6 +14,7 @@ import uuid
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import delete
+from starlette.requests import Request
 
 from app.core.database import AsyncSessionLocal
 from app.core.s3_client import get_s3_client
@@ -59,6 +60,16 @@ async def _cleanup(db, asset_id, blob_ref=None):
     await db.commit()
 
 
+def _fake_request() -> Request:
+    """get_asset_content is rate-limited (SEC-007); slowapi's decorator
+    requires a real starlette Request, not just any object, so direct
+    (non-HTTP) calls in these tests need a minimal one."""
+    return Request({
+        "type": "http", "method": "GET", "path": "/", "headers": [],
+        "query_string": b"", "client": ("127.0.0.1", 0),
+    })
+
+
 async def test_get_asset_content_returns_real_bytes():
     """F-11 (remediation audit) switched this endpoint from a buffered
     Response to a StreamingResponse — resp.body no longer exists, so this
@@ -69,7 +80,7 @@ async def test_get_asset_content_returns_real_bytes():
     async with AsyncSessionLocal() as db:
         asset, blob_ref = await _make_asset(db, org_id, b"hello hydration")
         try:
-            resp = await get_asset_content(str(asset.id), db=db, user={"org_id": org_id})
+            resp = await get_asset_content(_fake_request(), str(asset.id), db=db, user={"org_id": org_id})
             chunks = [chunk async for chunk in resp.body_iterator]
             assert b"".join(chunks) == b"hello hydration"
             assert resp.media_type == "text/plain"
@@ -87,7 +98,7 @@ async def test_get_asset_content_404_for_wrong_org():
         asset, blob_ref = await _make_asset(db, org_id, b"secret bytes")
         try:
             with pytest.raises(HTTPException) as exc_info:
-                await get_asset_content(str(asset.id), db=db, user={"org_id": other_org_id})
+                await get_asset_content(_fake_request(), str(asset.id), db=db, user={"org_id": other_org_id})
             assert exc_info.value.status_code == 404
         finally:
             await _cleanup(db, asset.id, blob_ref)
@@ -106,7 +117,7 @@ async def test_get_asset_content_rejects_folder():
         await db.commit()
         try:
             with pytest.raises(HTTPException) as exc_info:
-                await get_asset_content(str(folder.id), db=db, user={"org_id": org_id})
+                await get_asset_content(_fake_request(), str(folder.id), db=db, user={"org_id": org_id})
             assert exc_info.value.status_code == 400
         finally:
             await _cleanup(db, folder.id)
@@ -125,7 +136,7 @@ async def test_get_asset_content_404_when_no_blob_ref():
         await db.commit()
         try:
             with pytest.raises(HTTPException) as exc_info:
-                await get_asset_content(str(asset.id), db=db, user={"org_id": org_id})
+                await get_asset_content(_fake_request(), str(asset.id), db=db, user={"org_id": org_id})
             assert exc_info.value.status_code == 404
         finally:
             await _cleanup(db, asset.id)
