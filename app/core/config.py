@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "Dunemachines File Server"
     VERSION: str = "1.0.0"
     DEBUG: bool = False
+    DOCS_ENABLED: bool = True  # serves the public REST API docs at /api/docs
     PORT: int = 8007
 
     # Database
