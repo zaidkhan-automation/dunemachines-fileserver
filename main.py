@@ -48,8 +48,10 @@ app = FastAPI(
     title=settings.APP_NAME,
     version=settings.VERSION,
     description="Asset-centric file management platform with AI capabilities",
-    docs_url="/docs" if settings.DEBUG else None,
-    redoc_url="/redoc" if settings.DEBUG else None,
+    # nginx only forwards /api/ to this app, so the docs live there
+    docs_url="/api/docs" if settings.DOCS_ENABLED else None,
+    redoc_url="/api/redoc" if settings.DOCS_ENABLED else None,
+    openapi_url="/api/openapi.json" if settings.DOCS_ENABLED else None,
     lifespan=lifespan,
 )
 
