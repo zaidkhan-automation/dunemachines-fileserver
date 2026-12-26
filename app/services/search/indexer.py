@@ -101,6 +101,18 @@ async def index_asset(
         return False
 
 
+async def delete_many_from_index(asset_ids: List[str], org_id: str):
+    """Remove many assets from the Qdrant index, 1000 per request."""
+    for start in range(0, len(asset_ids), 1000):
+        try:
+            await get_qdrant().delete(
+                collection_name=_collection_name(org_id),
+                points_selector=[_point_id(a) for a in asset_ids[start:start + 1000]],
+            )
+        except Exception as e:
+            logger.error(f"Index deletion failed for {len(asset_ids)} assets: {e}")
+
+
 async def delete_from_index(asset_id: str, org_id: str):
     """Remove asset from Qdrant index."""
     try:

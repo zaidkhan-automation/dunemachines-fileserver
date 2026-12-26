@@ -51,6 +51,8 @@ async def exchange_token(req: TokenRequest):
             # there. identity["roles"] is resolve_identity's live lookup
             # of the real organization_members role for this exchange.
             "roles": payload.get("roles") or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+            # keeps the app user id on the exchanged token; org lookup does not read this claim
+            "source_uid": payload.get("uid"),
             "source": "duniverse",
         }, expires_delta=BRIDGED_TOKEN_EXPIRE)
         return TokenResponse(

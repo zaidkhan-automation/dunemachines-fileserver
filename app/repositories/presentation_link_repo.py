@@ -107,6 +107,17 @@ class PresentationLinkRepository:
         await db.flush()
         return result.rowcount
 
+    async def revoke_by_file_ids(self, db: AsyncSession, file_ids: list) -> None:
+        """Revoke every active link of many files, 1000 files per statement."""
+        now = datetime.utcnow()
+        for start in range(0, len(file_ids), 1000):
+            batch = [uuid.UUID(file_id) for file_id in file_ids[start:start + 1000]]
+            await db.execute(
+                update(PresentationLink)
+                .where(and_(PresentationLink.file_id.in_(batch), PresentationLink.revoked_at.is_(None)))
+                .values(revoked_at=now, updated_at=now)
+            )
+
     async def record_access(self, db: AsyncSession, link_id: uuid.UUID) -> None:
         """Atomic increment — access_count = access_count + 1 avoids a
         read-modify-write race under concurrent viewers of the same link."""

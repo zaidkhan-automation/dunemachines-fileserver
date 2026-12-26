@@ -145,7 +145,7 @@ async def get_current_user(
     """
     Dependency — extracts user from JWT.
     Tries native token first, then Duniverse token.
-    Returns: {user_id, org_id, email, roles}
+    Returns: {user_id, org_id, email, roles, uid}
     """
     token = credentials.credentials
 
@@ -182,6 +182,8 @@ async def get_current_user(
             # org-role lookup, then the blanket default if that found
             # nothing either.
             "roles": claimed_roles or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+            # source_uid is only set by this service's own token exchange
+            "uid": payload.get("uid") or (payload.get("source_uid") if trust_claims else None),
             "source": "native",
         }
     except HTTPException:
@@ -198,6 +200,7 @@ async def get_current_user(
             "org_id": identity["org_id"],
             "email": payload.get("email", ""),
             "roles": claimed_roles or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+            "uid": payload.get("uid"),
             "source": "duniverse",
         }
     except HTTPException:

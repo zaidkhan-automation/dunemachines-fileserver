@@ -112,6 +112,16 @@ async def github_connector_status(user: Dict = Depends(get_current_user)):
     }
 
 
+def require_github_app_user(user: Dict = Depends(get_current_user)) -> Dict:
+    """Allow only listed users: the GitHub App installation is shared by everyone on this server."""
+    if str(user.get("uid")) not in settings.github_connector_user_ids:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    return user
+
+
+_APP_ONLY = [Depends(require_github_app_user)]
+
+
 # ── GitHub Actions (Action Layer) ────────────────────────────────
 
 class GitHubInstallationRequest(BaseModel):
@@ -170,7 +180,7 @@ async def _get_github_client():
     return await auth.get_installation_client(str(installations[0]["id"]))
 
 
-@router.post("/github/pr/create")
+@router.post("/github/pr/create", dependencies=_APP_ONLY)
 async def create_github_pr(req: GitHubPRRequest, user: Dict = Depends(require_permission("connectors", "pr:create"))):
     """Create a pull request on GitHub."""
     try:
@@ -182,7 +192,7 @@ async def create_github_pr(req: GitHubPRRequest, user: Dict = Depends(require_pe
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/github/branch/create")
+@router.post("/github/branch/create", dependencies=_APP_ONLY)
 async def create_github_branch(req: GitHubBranchRequest, user: Dict = Depends(require_permission("connectors", "branch:create"))):
     """Create a branch on GitHub."""
     try:
@@ -194,7 +204,7 @@ async def create_github_branch(req: GitHubBranchRequest, user: Dict = Depends(re
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/github/file/push")
+@router.post("/github/file/push", dependencies=_APP_ONLY)
 async def push_github_file(req: GitHubFileRequest, user: Dict = Depends(require_permission("connectors", "commit"))):
     """Push a file to GitHub repo."""
     try:
@@ -206,7 +216,7 @@ async def push_github_file(req: GitHubFileRequest, user: Dict = Depends(require_
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/github/comment")
+@router.post("/github/comment", dependencies=_APP_ONLY)
 async def github_comment(req: GitHubCommentRequest, user: Dict = Depends(require_permission("connectors", "pr:comment"))):
     """Comment on a GitHub issue or PR."""
     try:
@@ -218,7 +228,7 @@ async def github_comment(req: GitHubCommentRequest, user: Dict = Depends(require
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/github/sync/installation")
+@router.post("/github/sync/installation", dependencies=_APP_ONLY)
 async def sync_via_installation(
     owner: str,
     repo: str,
@@ -236,7 +246,7 @@ async def sync_via_installation(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/github/installation/repos")
+@router.get("/github/installation/repos", dependencies=_APP_ONLY)
 async def list_installation_repos(
     user: Dict = Depends(get_current_user),
 ):

@@ -81,6 +81,13 @@ class Settings(BaseSettings):
     GITHUB_WEBHOOK_SECRET: str
     GITHUB_CLIENT_ID: str
     GITHUB_CLIENT_SECRET: str
+    # App user ids allowed to use the shared GitHub App installation, comma separated. Empty means nobody.
+    GITHUB_CONNECTOR_USER_IDS: str = ""
+
+    @property
+    def github_connector_user_ids(self) -> set[str]:
+        """The user ids in GITHUB_CONNECTOR_USER_IDS."""
+        return {part.strip() for part in self.GITHUB_CONNECTOR_USER_IDS.split(",") if part.strip()}
 
     class Config:
         env_file = ".env"
