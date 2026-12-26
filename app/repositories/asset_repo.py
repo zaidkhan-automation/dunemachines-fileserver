@@ -176,6 +176,27 @@ class AssetRepository:
         )
         return result.rowcount > 0
 
+    async def soft_delete_tree(self, db: AsyncSession, folder_id: str, org_id: str) -> list:
+        """Soft delete a folder and everything below it; returns (id, blob_ref) of each row deleted now."""
+        org_uuid = uuid.UUID(org_id)
+        tree = (
+            select(Asset.id)
+            .where(and_(Asset.id == uuid.UUID(folder_id), Asset.organization_id == org_uuid))
+            .cte("tree", recursive=True)
+        )
+        # walks through already deleted subfolders too, their contents can still be live
+        tree = tree.union(
+            select(Asset.id).where(and_(Asset.parent_id == tree.c.id, Asset.organization_id == org_uuid))
+        )
+        result = await db.execute(
+            update(Asset)
+            .where(and_(Asset.id.in_(select(tree.c.id)), Asset.deleted_at.is_(None)))
+            .values(status=AssetStatus.DELETED, deleted_at=datetime.utcnow())
+            .returning(Asset.id, Asset.blob_ref)
+            .execution_options(synchronize_session=False)
+        )
+        return [(str(row.id), row.blob_ref) for row in result]
+
     async def search_fulltext(
         self,
         db: AsyncSession,
