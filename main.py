@@ -167,7 +167,9 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=settings.PORT,
         reload=settings.DEBUG,
-        workers=1 if settings.DEBUG else 2,
+        # One process: each one subscribes to the upload events, so a second would process every upload again. uvicorn also kills a
+        # worker that doesn't answer within 5 s, and loading this app takes longer than that.
+        workers=1,
         log_level="debug" if settings.DEBUG else "info",
         log_config=log_config,
     )
