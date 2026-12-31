@@ -6,6 +6,7 @@ from typing import Optional, List, Dict
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.security import get_current_user
+from app.utils.pagination import MAX_LIST_OFFSET
 from app.services.permissions.rbac import require_permission
 from app.repositories.asset_repo import asset_repo
 from app.services.search.search_service import search_service, SearchMode
@@ -41,7 +42,7 @@ async def search_assets(
     mode: str = Query(default="hybrid"),
     asset_types: Optional[List[str]] = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_LIST_OFFSET),
     db: AsyncSession = Depends(get_db),
     user: Dict = Depends(get_current_user),
 ):
@@ -71,8 +72,8 @@ async def list_assets(
     asset_type: Optional[str] = None,
     parent_id: Optional[str] = None,
     status: Optional[str] = None,
-    limit: int = Query(default=50, le=200),
-    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=MAX_LIST_OFFSET),
     db: AsyncSession = Depends(get_db),
     user: Dict = Depends(get_current_user),
 ):
@@ -141,7 +142,7 @@ async def report_content_event(
 async def get_full_tree(
     root_id: Optional[str] = Query(default=None, description="Start from this folder, or omit for org root"),
     project_id: Optional[str] = None,
-    max_depth: int = Query(default=10, le=20),
+    max_depth: int = Query(default=10, ge=0, le=20),
     db: AsyncSession = Depends(get_db),
     user: Dict = Depends(get_current_user),
 ):

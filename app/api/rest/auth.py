@@ -2,7 +2,7 @@ from datetime import timedelta
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional
-from app.core.security import create_access_token, get_current_user, resolve_identity, DEFAULT_BRIDGED_ROLES
+from app.core.security import create_access_token, get_current_user, resolve_identity, ensure_session_active, DEFAULT_BRIDGED_ROLES
 
 # Scoped to this exchange only (not the global ACCESS_TOKEN_EXPIRE_MINUTES
 # default, which other issuers here rely on for legitimately long-lived
@@ -29,13 +29,15 @@ class TokenResponse(BaseModel):
 async def exchange_token(req: TokenRequest):
     """
     Exchange a Duniverse JWT for a file server token.
-    This allows Duniverse users to access the file server.
+    This allows Duniverse users to access the file server. A signed-out
+    session is refused, and the new token keeps the session's sid.
     """
     from app.core.security import decode_duniverse_token
     try:
         payload = decode_duniverse_token(req.duniverse_token)
         if not (payload.get("sub") or payload.get("user_id")):
             raise HTTPException(status_code=401, detail="Invalid Duniverse token")
+        await ensure_session_active(payload)
         identity = await resolve_identity(payload)
 
         token = create_access_token({
@@ -54,6 +56,8 @@ async def exchange_token(req: TokenRequest):
             # keeps the app user id on the exchanged token; org lookup does not read this claim
             "source_uid": payload.get("uid"),
             "source": "duniverse",
+            # carries the device session so signing that device out also ends this token
+            **({"sid": payload["sid"]} if payload.get("sid") else {}),
         }, expires_delta=BRIDGED_TOKEN_EXPIRE)
         return TokenResponse(
             access_token=token,

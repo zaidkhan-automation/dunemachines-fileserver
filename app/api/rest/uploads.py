@@ -8,7 +8,7 @@ from app.services.uploads.upload_service import upload_service
 from app.core.database import get_db
 from app.core.config import settings
 from app.core.security import get_current_user
-from app.core.rate_limit import limiter
+from app.core.rate_limit import limiter, user_or_ip_key
 from app.services.permissions.rbac import require_permission
 from app.repositories.asset_repo import asset_repo
 from app.events.producers import publish_upload_complete, publish_event
@@ -76,7 +76,7 @@ class CompleteUploadRequest(BaseModel):
 
 
 @router.post("/init", status_code=status.HTTP_201_CREATED)
-@limiter.limit("10/minute")
+@limiter.limit("10/minute", key_func=user_or_ip_key)
 async def init_upload(
     request: Request,
     req: InitUploadRequest,
@@ -154,7 +154,7 @@ async def init_upload(
 
 
 @router.post("/{upload_id}/complete")
-@limiter.limit("5/minute")
+@limiter.limit("5/minute", key_func=user_or_ip_key)
 async def complete_upload(
     request: Request,
     upload_id: str,
@@ -263,7 +263,7 @@ async def complete_upload(
 
 
 @router.get("/{upload_id}/download-url")
-@limiter.limit("50/minute")
+@limiter.limit("50/minute", key_func=user_or_ip_key)
 async def get_download_url(
     request: Request,
     upload_id: str,

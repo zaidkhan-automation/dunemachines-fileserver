@@ -12,7 +12,7 @@ import logging
 from datetime import datetime
 from typing import Dict, Set, Optional
 from fastapi import WebSocket, WebSocketDisconnect, APIRouter, Query
-from app.core.security import decode_token, decode_duniverse_token, resolve_identity, DEFAULT_BRIDGED_ROLES
+from app.core.security import decode_token, decode_duniverse_token, resolve_identity, ensure_session_active, DEFAULT_BRIDGED_ROLES
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -136,11 +136,12 @@ manager = ConnectionManager()
 # ── Auth helper ───────────────────────────────────────────────────
 
 async def authenticate_ws(token: str) -> Optional[dict]:
-    """Authenticate WebSocket connection via JWT."""
+    """Authenticate WebSocket connection via JWT; None for a bad token or a signed-out session."""
     if not token:
         return None
     try:
         payload = decode_token(token)
+        await ensure_session_active(payload)
         identity = await resolve_identity(payload)
         return {
             "user_id": identity["user_id"],
@@ -156,6 +157,7 @@ async def authenticate_ws(token: str) -> Optional[dict]:
         pass
     try:
         payload = decode_duniverse_token(token)
+        await ensure_session_active(payload)
         identity = await resolve_identity(payload)
         return {
             "user_id": identity["user_id"],

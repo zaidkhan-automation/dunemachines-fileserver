@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import get_current_user
+from app.utils.pagination import MAX_LIST_OFFSET
 from app.services.permissions.rbac import require_permission
 from app.repositories.asset_repo import asset_repo
 from app.repositories.presentation_link_repo import presentation_link_repo
@@ -99,8 +100,8 @@ async def create_folder(
 async def list_folder_contents(
     folder_id: str,
     asset_type: Optional[str] = None,
-    limit: int = Query(default=50, le=200),
-    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=MAX_LIST_OFFSET),
     db: AsyncSession = Depends(get_db),
     user: Dict = Depends(get_current_user),
 ):

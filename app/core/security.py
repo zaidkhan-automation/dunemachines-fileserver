@@ -1,6 +1,8 @@
 """
 JWT authentication — supports both Duniverse tokens and native file server tokens.
 """
+import asyncio
+import logging
 import uuid
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
@@ -11,6 +13,61 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from app.core.config import settings
 
 security = HTTPBearer()
+logger = logging.getLogger(__name__)
+
+# Signed-out device sessions. duniverse-backend writes auth:sid_revoked:<sid>
+# to its own Redis (db 0) when a session is logged out; tokens carrying that
+# sid must stop working here too. The check fails open on a Redis problem
+# (the access token still expires on its own) and is capped at about one
+# second so a slow Redis can never stall every request.
+_SID_REVOKED_KEY = "auth:sid_revoked:{}"
+_REVOKE_CHECK_TIMEOUT_S = 1.0
+_revoke_redis = None
+
+
+def _get_revoke_redis():
+    """Return the shared async client for the session-revocation Redis (created on first use)."""
+    global _revoke_redis
+    if _revoke_redis is None:
+        import redis.asyncio as aioredis
+        from redis.asyncio.retry import Retry
+        from redis.backoff import NoBackoff
+        _revoke_redis = aioredis.from_url(
+            settings.AUTH_REVOKE_REDIS_URL,
+            socket_timeout=_REVOKE_CHECK_TIMEOUT_S,
+            socket_connect_timeout=_REVOKE_CHECK_TIMEOUT_S,
+            retry=Retry(NoBackoff(), 0),
+            retry_on_timeout=False,
+        )
+    return _revoke_redis
+
+
+async def is_session_revoked(payload: Dict[str, Any]) -> bool:
+    """True when the token's device session (its "sid" claim) was signed out.
+
+    Tokens without a sid are never refused here. A Redis error or timeout
+    counts as not revoked and is logged as a warning."""
+    sid = payload.get("sid") if isinstance(payload, dict) else None
+    if not sid or not isinstance(sid, str):
+        return False
+    try:
+        client = _get_revoke_redis()
+        return bool(await asyncio.wait_for(
+            client.exists(_SID_REVOKED_KEY.format(sid)), timeout=_REVOKE_CHECK_TIMEOUT_S,
+        ))
+    except Exception as e:
+        logger.warning("session revocation check failed, allowing request: %s", type(e).__name__)
+        return False
+
+
+async def ensure_session_active(payload: Dict[str, Any]) -> None:
+    """Raise 401 "Session ended" when the token's device session was signed out."""
+    if await is_session_revoked(payload):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session ended",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 # Tokens bridged in from Duniverse (native login, no fileserver RBAC concept
 # of their own) never carry a roles claim. get_current_user's first choice is
@@ -144,7 +201,8 @@ async def get_current_user(
 ) -> Dict[str, Any]:
     """
     Dependency — extracts user from JWT.
-    Tries native token first, then Duniverse token.
+    Tries native token first, then Duniverse token, and refuses a token
+    whose device session was signed out (401 "Session ended").
     Returns: {user_id, org_id, email, roles, uid}
     """
     token = credentials.credentials
@@ -152,6 +210,10 @@ async def get_current_user(
     # Try native token
     try:
         payload = decode_token(token)
+    except HTTPException:
+        payload = None
+    if payload is not None:
+        await ensure_session_active(payload)
         # This service's own JWT_SECRET is also shared with
         # dunemachines_backend for the agent-sync bridge
         # (fileserver_sync.mint_fileserver_token) — a token decoding
@@ -186,29 +248,28 @@ async def get_current_user(
             "uid": payload.get("uid") or (payload.get("source_uid") if trust_claims else None),
             "source": "native",
         }
-    except HTTPException:
-        pass
 
     # Try Duniverse token
     try:
         payload = decode_duniverse_token(token)
-        trust_claims = payload.get("issuer") == "fileserver"
-        identity = await resolve_identity(payload, trust_claims=trust_claims)
-        claimed_roles = payload.get("roles") if trust_claims else None
-        return {
-            "user_id": identity["user_id"],
-            "org_id": identity["org_id"],
-            "email": payload.get("email", ""),
-            "roles": claimed_roles or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
-            "uid": payload.get("uid"),
-            "source": "duniverse",
-        }
     except HTTPException:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    await ensure_session_active(payload)
+    trust_claims = payload.get("issuer") == "fileserver"
+    identity = await resolve_identity(payload, trust_claims=trust_claims)
+    claimed_roles = payload.get("roles") if trust_claims else None
+    return {
+        "user_id": identity["user_id"],
+        "org_id": identity["org_id"],
+        "email": payload.get("email", ""),
+        "roles": claimed_roles or identity.get("roles") or DEFAULT_BRIDGED_ROLES,
+        "uid": payload.get("uid"),
+        "source": "duniverse",
+    }
 
 
 # ── Password hashing (presentation-link password protection) ───────────

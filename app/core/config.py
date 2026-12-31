@@ -19,6 +19,8 @@ class Settings(BaseSettings):
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379/2"
+    # Redis where duniverse-backend writes auth:sid_revoked:<sid> when a device session is signed out.
+    AUTH_REVOKE_REDIS_URL: str = "redis://localhost:6379/0"
 
     # Storage (MinIO/S3)
     STORAGE_ENDPOINT: str = "http://localhost:9000"

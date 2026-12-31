@@ -24,3 +24,28 @@ from slowapi.util import get_remote_address
 from app.core.config import settings
 
 limiter = Limiter(key_func=get_remote_address, storage_uri=settings.REDIS_URL)
+
+
+def user_or_ip_key(request) -> str:
+    """Rate-limit key for the signed-in user of a request, or the client IP.
+
+    Uploads from Omnius all arrive from 127.0.0.1, so keying by IP made every
+    user share one budget. The bearer token's signature is verified with the
+    native secret, then the Duniverse secret; on any failure (no token, bad
+    or expired token) the remote address is used, same as before."""
+    from jose import jwt, JWTError
+
+    auth = request.headers.get("authorization", "")
+    if auth[:7].lower() == "bearer ":
+        token = auth[7:].strip()
+        for secret in (settings.JWT_SECRET, settings.DUNIVERSE_JWT_SECRET):
+            if not secret:
+                continue
+            try:
+                payload = jwt.decode(token, secret, algorithms=[settings.JWT_ALGORITHM])
+            except (JWTError, ValueError, TypeError):
+                continue
+            ident = payload.get("uid") or payload.get("source_uid") or payload.get("sub") or payload.get("user_id")
+            if ident:
+                return f"user:{ident}"
+    return get_remote_address(request)
