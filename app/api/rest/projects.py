@@ -4,6 +4,7 @@ from typing import Optional, Dict
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.security import get_current_user
+from app.utils.pagination import MAX_LIST_OFFSET
 from app.services.permissions.rbac import require_permission
 from app.repositories.project_repo import project_repo
 
@@ -63,8 +64,8 @@ async def create_project(
 
 @router.get("/")
 async def list_projects(
-    limit: int = Query(default=50, le=200),
-    offset: int = 0,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=MAX_LIST_OFFSET),
     db: AsyncSession = Depends(get_db),
     user: Dict = Depends(get_current_user),
 ):

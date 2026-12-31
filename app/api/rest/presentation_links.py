@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime
 from typing import Dict
 
-from fastapi import APIRouter, HTTPException, Depends, Request, status
+from fastapi import APIRouter, HTTPException, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -191,21 +191,41 @@ async def revoke_presentation_link(
 
 # ── Public endpoints (no auth) ──────────────────────────────────────────
 
+# The shared deck is the owner's raw markdown, shown in a browser. These
+# headers stop the JSON from being rendered or framed as a page, keep the
+# link token out of Referer, and stop caches from serving a link after it
+# was revoked, expired or password-locked.
+SHARE_RESPONSE_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def _share_error(status_code: int, detail: str) -> HTTPException:
+    """An HTTPException for the public share endpoints that carries the share security headers."""
+    return HTTPException(status_code=status_code, detail=detail, headers=dict(SHARE_RESPONSE_HEADERS))
+
+
 @public_router.get("/{token}", response_model=ResolvedPresentationResponse)
 @limiter.limit("100/hour")
 async def resolve_presentation_link(
     request: Request,
+    response: Response,
     token: str,
     unlock: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
     """Public resolve — no auth. Same 404 for invalid/expired/revoked (no
-    metadata leak); 403 only for a set-but-not-yet-unlocked password."""
+    metadata leak); 403 only for a set-but-not-yet-unlocked password.
+    Every answer carries the share security headers."""
+    response.headers.update(SHARE_RESPONSE_HEADERS)
     result = await presentation_service.resolve_link(db, token, unlock_token=unlock)
     if result.status == ResolveResult.NOT_FOUND:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        raise _share_error(status.HTTP_404_NOT_FOUND, "Not found")
     if result.status == ResolveResult.PASSWORD_REQUIRED:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Password required")
+        raise _share_error(status.HTTP_403_FORBIDDEN, "Password required")
     return ResolvedPresentationResponse(**result.data)
 
 
@@ -219,6 +239,7 @@ def _unlock_rate_key(request: Request) -> str:
 @limiter.limit("10/hour", key_func=_unlock_rate_key)
 async def unlock_presentation_link(
     request: Request,
+    response: Response,
     token: str,
     req: UnlockRequest,
     db: AsyncSession = Depends(get_db),
@@ -226,16 +247,17 @@ async def unlock_presentation_link(
     """Public unlock — no auth, rate-limited per IP+token. Verifies the
     password and, on success, mints a 5-minute JWT scoped to this one
     link token (see create_unlock_token) for use as ?unlock=... on the
-    resolve endpoint."""
+    resolve endpoint. Carries the share security headers."""
+    response.headers.update(SHARE_RESPONSE_HEADERS)
     link = await presentation_link_repo.get_by_token(db, token)
     if link is None or link.revoked_at is not None or (
         link.expires_at is not None and link.expires_at < datetime.utcnow()
     ):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        raise _share_error(status.HTTP_404_NOT_FOUND, "Not found")
     if link.password_hash is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This link has no password")
+        raise _share_error(status.HTTP_400_BAD_REQUEST, "This link has no password")
 
     if not verify_password(req.password, link.password_hash):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Incorrect password")
+        raise _share_error(status.HTTP_403_FORBIDDEN, "Incorrect password")
 
     return UnlockResponse(success=True, token=create_unlock_token(token))

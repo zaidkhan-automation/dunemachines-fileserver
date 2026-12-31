@@ -11,6 +11,7 @@ from typing import List, Optional
 from datetime import datetime
 
 from app.core.config import settings
+from app.utils.pagination import clamp_limit, clamp_offset
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,8 @@ class Query:
         project_id: Optional[str] = None,
         status: Optional[str] = None,
     ) -> AssetConnection:
-        """List assets with filtering."""
+        """List assets with filtering; limit is clamped to 1..200 and offset to >= 0."""
+        limit, offset = clamp_limit(limit), clamp_offset(offset)
         request = info.context["request"]
         user = getattr(request.state, "user", None)
         if not user:
@@ -129,7 +131,8 @@ class Query:
         asset_types: Optional[List[str]] = None,
         limit: int = 20,
     ) -> SearchConnection:
-        """Search assets — fulltext, semantic, or hybrid."""
+        """Search assets — fulltext, semantic, or hybrid; limit is clamped to 1..100 like the REST search."""
+        limit = clamp_limit(limit, 100)
         request = info.context["request"]
         user = getattr(request.state, "user", None)
         if not user:
@@ -166,7 +169,8 @@ class Query:
 
     @strawberry.field
     async def projects(self, info, limit: int = 50) -> List[ProjectType]:
-        """List all projects."""
+        """List projects; limit is clamped to 1..200."""
+        limit = clamp_limit(limit)
         request = info.context["request"]
         user = getattr(request.state, "user", None)
         if not user:
@@ -289,15 +293,16 @@ schema = strawberry.Schema(
 
 
 async def get_context(request):
-    """Inject user into GraphQL context from JWT."""
+    """Inject user into GraphQL context from JWT; a signed-out session leaves user as None."""
 
     user = None
     auth_header = request.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:]
         try:
-            from app.core.security import decode_token, resolve_identity, DEFAULT_BRIDGED_ROLES
+            from app.core.security import decode_token, resolve_identity, ensure_session_active, DEFAULT_BRIDGED_ROLES
             payload = decode_token(token)
+            await ensure_session_active(payload)
             identity = await resolve_identity(payload)
             user = {
                 "user_id": identity["user_id"],
@@ -321,8 +326,9 @@ async def get_context(request):
             logger.debug("GraphQL native token auth failed, trying Duniverse token: %s: %s",
                          type(native_exc).__name__, native_exc)
             try:
-                from app.core.security import decode_duniverse_token, resolve_identity, DEFAULT_BRIDGED_ROLES
+                from app.core.security import decode_duniverse_token, resolve_identity, ensure_session_active, DEFAULT_BRIDGED_ROLES
                 payload = decode_duniverse_token(token)
+                await ensure_session_active(payload)
                 identity = await resolve_identity(payload)
                 user = {
                     "user_id": identity["user_id"],
