@@ -169,3 +169,30 @@ async def get_org_role(user_id: int, org_id: str) -> Optional[str]:
         logger.warning(f"org-role cache write failed for user_id={user_id} org_id={org_id}: {e}")
 
     return result
+
+
+async def count_other_org_members(org_id: str, exclude_user_id: Optional[int]) -> Optional[int]:
+    """How many members org_id has in omnius_db.organization_members besides
+    exclude_user_id. Returns None when omnius_db can't be read — callers must
+    treat None as "unknown" and refuse to remove the org, not as zero. Never
+    cached: the account-purge path needs a fresh, correct answer before making
+    an irreversible whole-org deletion."""
+    try:
+        pool = await _get_pool()
+        if pool is None:
+            return None
+        async with pool.acquire() as conn:
+            if exclude_user_id is None:
+                n = await conn.fetchval(
+                    "SELECT count(*) FROM organization_members WHERE org_id = $1::uuid",
+                    org_id,
+                )
+            else:
+                n = await conn.fetchval(
+                    "SELECT count(*) FROM organization_members WHERE org_id = $1::uuid AND user_id != $2",
+                    org_id, exclude_user_id,
+                )
+        return int(n)
+    except Exception as e:
+        logger.warning(f"org-member count failed for org_id={org_id}: {e}")
+        return None
