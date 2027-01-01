@@ -17,6 +17,7 @@ from starlette.datastructures import Headers
 from sqlalchemy import select
 
 import app.models  # noqa: F401 — registers every table on Base
+from app.core.config import Settings, settings
 from app.core.database import AsyncSessionLocal, Base, engine, get_db
 from app.core.security import _BRIDGED_ORG_NAMESPACE, _BRIDGED_USER_NAMESPACE, resolve_identity
 from app.models.asset import Asset, AssetStatus
@@ -124,42 +125,42 @@ async def _count(db, model, **eq):
 # ── Internal-caller guard ───────────────────────────────────────────────────
 
 def test_guard_rejects_non_loopback(monkeypatch):
-    monkeypatch.setenv("INTERNAL_SECRET", "testsecret")
+    monkeypatch.setattr(settings, "INTERNAL_SECRET", "testsecret")
     with pytest.raises(HTTPException) as e:
         verify_internal_caller(_fake_request(host="10.1.2.3", headers={"X-Internal-Secret": "testsecret"}))
     assert e.value.status_code == 404
 
 
 def test_guard_rejects_proxied(monkeypatch):
-    monkeypatch.setenv("INTERNAL_SECRET", "testsecret")
+    monkeypatch.setattr(settings, "INTERNAL_SECRET", "testsecret")
     with pytest.raises(HTTPException) as e:
         verify_internal_caller(_fake_request(headers={"X-Internal-Secret": "testsecret", "x-forwarded-for": "9.9.9.9"}))
     assert e.value.status_code == 404
 
 
 def test_guard_rejects_missing_secret_header(monkeypatch):
-    monkeypatch.setenv("INTERNAL_SECRET", "testsecret")
+    monkeypatch.setattr(settings, "INTERNAL_SECRET", "testsecret")
     with pytest.raises(HTTPException) as e:
         verify_internal_caller(_fake_request(headers={}))
     assert e.value.status_code == 403
 
 
 def test_guard_rejects_wrong_secret(monkeypatch):
-    monkeypatch.setenv("INTERNAL_SECRET", "testsecret")
+    monkeypatch.setattr(settings, "INTERNAL_SECRET", "testsecret")
     with pytest.raises(HTTPException) as e:
         verify_internal_caller(_fake_request(headers={"X-Internal-Secret": "nope"}))
     assert e.value.status_code == 403
 
 
 def test_guard_rejects_when_secret_unset(monkeypatch):
-    monkeypatch.delenv("INTERNAL_SECRET", raising=False)
+    monkeypatch.setattr(settings, "INTERNAL_SECRET", "")
     with pytest.raises(HTTPException) as e:
         verify_internal_caller(_fake_request(headers={"X-Internal-Secret": "whatever"}))
     assert e.value.status_code == 403
 
 
 def test_guard_allows_loopback_with_right_secret(monkeypatch):
-    monkeypatch.setenv("INTERNAL_SECRET", "testsecret")
+    monkeypatch.setattr(settings, "INTERNAL_SECRET", "testsecret")
     verify_internal_caller(_fake_request(headers={"X-Internal-Secret": "testsecret"}))
 
 
@@ -202,6 +203,13 @@ async def test_endpoint_purges_app_and_omnius_sync_identities(monkeypatch):
         again = await purge_endpoint(username=username, uid=uid, db=db)
         await db.commit()
     assert again["deleted"]["assets"] == 0 and again["org_removed"] is False
+
+
+def test_secret_is_read_from_the_env_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("INTERNAL_SECRET", raising=False)
+    env = tmp_path / ".env"
+    env.write_text("INTERNAL_SECRET=from-the-file\n")
+    assert Settings(_env_file=str(env)).INTERNAL_SECRET == "from-the-file"
 
 
 # ── Sole member: content gone AND org removed ───────────────────────────────

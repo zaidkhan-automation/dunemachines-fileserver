@@ -4,12 +4,12 @@ public OpenAPI — nginx forwards only /api/ to this app, so the bare /internal
 mount is unreachable from outside on top of the guard below."""
 import hmac
 import logging
-import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import resolve_identity
 from app.services.purge.account_purge import purge_user as purge_user_data
@@ -27,7 +27,7 @@ def verify_internal_caller(request: Request) -> None:
     client = request.client.host if request.client else ""
     if client not in _LOOPBACK or any(h in request.headers for h in _PROXY_HEADERS):
         raise HTTPException(status_code=404, detail="Not Found")
-    secret = os.getenv("INTERNAL_SECRET", "")
+    secret = settings.INTERNAL_SECRET
     if not secret:
         logger.error("INTERNAL_SECRET is not set, internal calls are refused")
         raise HTTPException(status_code=403, detail="Forbidden")
