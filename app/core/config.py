@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     # (or per-user derivation) when unset or unreachable.
     OMNIUS_DB_URL: Optional[str] = None
 
+    # Shared secret for calls from our own services on this host; empty refuses them all
+    INTERNAL_SECRET: str = ""
+
     # Redis
     REDIS_URL: str = "redis://localhost:6379/2"
     # Redis where duniverse-backend writes auth:sid_revoked:<sid> when a device session is signed out.
