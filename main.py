@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.core.logging import setup_logging
 from app.core.events import on_startup, on_shutdown
 from app.core.rate_limit import limiter
+from app.core.unavailable import register_unavailable_handlers
 from app.api.rest.uploads import router as uploads_router
 from app.api.rest.files import router as assets_router
 from app.api.rest.folders import router as folders_router
@@ -102,6 +103,9 @@ async def global_error_handler(request: Request, exc: Exception):
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"error": "internal_server_error", "detail": str(exc) if settings.DEBUG else "An error occurred"},
     )
+
+
+register_unavailable_handlers(app)
 
 
 # ── Routes ────────────────────────────────────────────────────────
