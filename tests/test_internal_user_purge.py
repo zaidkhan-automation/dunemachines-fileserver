@@ -178,6 +178,32 @@ async def test_identity_derivation_matches_resolve_identity(monkeypatch):
     assert resp["ok"] is True and resp["deleted"]["assets"] == 0 and resp["org_removed"] is False
 
 
+async def test_endpoint_purges_app_and_omnius_sync_identities(monkeypatch):
+    _install_fakes(monkeypatch, _FakeS3())
+    username, uid = "purge-two-identities", "515151"
+    names = (username, uid)
+    users = [uuid.uuid5(_BRIDGED_USER_NAMESPACE, n) for n in names]
+    orgs = [uuid.uuid5(_BRIDGED_ORG_NAMESPACE, n) for n in names]
+    async with AsyncSessionLocal() as db:
+        for org, user in zip(orgs, users):
+            db.add(Organization(id=org, name="o", slug=uuid.uuid4().hex, owner_id=user))
+            await db.flush()
+            await _seed_assets(db, org, user)
+        await db.commit()
+    async with AsyncSessionLocal() as db:
+        resp = await purge_endpoint(username=username, uid=uid, db=db)
+        await db.commit()
+    assert resp["org_removed"] is True
+    async with AsyncSessionLocal() as db:
+        left = (await db.execute(select(Asset).where(Asset.created_by.in_(users)))).scalars().all()
+        left_orgs = (await db.execute(select(Organization).where(Organization.id.in_(orgs)))).scalars().all()
+    assert left == [] and left_orgs == []
+    async with AsyncSessionLocal() as db:
+        again = await purge_endpoint(username=username, uid=uid, db=db)
+        await db.commit()
+    assert again["deleted"]["assets"] == 0 and again["org_removed"] is False
+
+
 # ── Sole member: content gone AND org removed ───────────────────────────────
 
 async def test_sole_member_org_removed(monkeypatch):

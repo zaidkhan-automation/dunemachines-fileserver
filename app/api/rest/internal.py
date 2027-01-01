@@ -59,29 +59,28 @@ async def purge_user(
     if uid is not None and not uid.isdigit():
         raise HTTPException(status_code=422, detail="uid must be a numeric string")
 
-    payload = {"sub": username}
-    if uid is not None:
-        payload["uid"] = uid
-    # Bridged tokens are never self-issued (issuer != "fileserver"), so their
-    # user_id/org_id come from the live lookup / per-user derivation, not a
-    # claim — trust_claims=False matches get_current_user for these tokens.
-    identity = await resolve_identity(payload, trust_claims=False)
-    user_id = identity["user_id"]
-    org_id = identity["org_id"]
+    # A user has two identities here: the app's tokens carry the username as "sub",
+    # while tokens Omnius mints for its file sync carry the numeric id. Purge both.
+    subs = [username] if uid is None or uid == username else [username, uid]
+    identities, totals = [], {}
+    for sub in subs:
+        payload = {"sub": sub}
+        if uid is not None:
+            payload["uid"] = uid
+        # Bridged tokens are never self-issued, so their user_id/org_id come from the
+        # live lookup or per-user derivation, not a claim (trust_claims=False).
+        identity = await resolve_identity(payload, trust_claims=False)
+        identities.append(identity)
+        counts = await purge_user_data(db, identity["user_id"], identity["org_id"], int(uid) if uid is not None else None)
+        for key, value in counts.items():
+            totals[key] = (totals.get(key, False) or value) if isinstance(value, bool) else totals.get(key, 0) + value
 
-    counts = await purge_user_data(db, user_id, org_id, int(uid) if uid is not None else None)
     return {
         "ok": True,
-        "user_id": user_id,
-        "org_id": org_id,
-        "deleted": {
-            "assets": counts["assets"],
-            "folders": counts["folders"],
-            "projects": counts["projects"],
-            "links": counts["links"],
-            "objects_removed": counts["objects_removed"],
-        },
-        "objects_failed": counts["objects_failed"],
-        "org_removed": counts["org_removed"],
-        "org_kept_other_members": counts["org_kept_other_members"],
+        "user_id": identities[0]["user_id"],
+        "org_id": identities[0]["org_id"],
+        "deleted": {key: totals[key] for key in ("assets", "folders", "projects", "links", "objects_removed")},
+        "objects_failed": totals["objects_failed"],
+        "org_removed": totals["org_removed"],
+        "org_kept_other_members": totals["org_kept_other_members"] and not totals["org_removed"],
     }
