@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import resolve_identity
-from app.services.purge.account_purge import purge_org
+from app.services.purge.account_purge import purge_user as purge_user_data
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +50,12 @@ async def purge_user(
     uid: Optional[str] = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Erase all fileserver data for one Duniverse user. org_id is derived
-    exactly as auth derives it for that user's bridged tokens (same
-    resolve_identity path, same {sub, uid} payload shape), so the data purged
-    is byte-for-byte the org their uploads were written to. Idempotent —
-    repeat calls return zero counts, never an error."""
+    """Erase one Duniverse user's own fileserver content everywhere, and remove
+    their org only if they were its last member. user_id and org_id are derived
+    exactly as auth derives them for that user's bridged tokens (same
+    resolve_identity path, same {sub, uid} payload shape), so the content purged
+    is the user's own and the org matches where their uploads were written.
+    Idempotent — repeat calls return zero counts and org_removed False."""
     if uid is not None and not uid.isdigit():
         raise HTTPException(status_code=422, detail="uid must be a numeric string")
 
@@ -62,14 +63,16 @@ async def purge_user(
     if uid is not None:
         payload["uid"] = uid
     # Bridged tokens are never self-issued (issuer != "fileserver"), so their
-    # org_id must come from the live lookup / per-user derivation, not a
+    # user_id/org_id come from the live lookup / per-user derivation, not a
     # claim — trust_claims=False matches get_current_user for these tokens.
     identity = await resolve_identity(payload, trust_claims=False)
+    user_id = identity["user_id"]
     org_id = identity["org_id"]
 
-    counts = await purge_org(db, org_id)
+    counts = await purge_user_data(db, user_id, org_id, int(uid) if uid is not None else None)
     return {
         "ok": True,
+        "user_id": user_id,
         "org_id": org_id,
         "deleted": {
             "assets": counts["assets"],
@@ -79,4 +82,6 @@ async def purge_user(
             "objects_removed": counts["objects_removed"],
         },
         "objects_failed": counts["objects_failed"],
+        "org_removed": counts["org_removed"],
+        "org_kept_other_members": counts["org_kept_other_members"],
     }

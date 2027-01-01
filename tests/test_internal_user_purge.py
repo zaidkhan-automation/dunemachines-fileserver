@@ -1,11 +1,10 @@
 """Edge-case tests for the internal account-purge endpoint.
 
-Runs against a throwaway Postgres (real asset/version/link schema, real FK
-ordering) with a fake object store and a stubbed search index — never a live
-bucket or Qdrant. Service and route functions are called directly, same as
-the other DB-backed tests in this suite (TestClient's portal doesn't mix with
-an async DB created outside it); the pure validation/schema cases that don't
-touch the DB use TestClient against a throwaway app.
+Runs against a throwaway Postgres (real schema, real FK ordering) with a fake
+object store, a stubbed search index and a stubbed omnius membership read —
+never a live bucket, Qdrant or omnius_db. Service and route functions are
+called directly, same as the other DB-backed tests in this suite; the pure
+validation/schema cases use TestClient against a throwaway app.
 """
 import uuid
 from types import SimpleNamespace
@@ -15,10 +14,11 @@ import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.datastructures import Headers
+from sqlalchemy import select
 
 import app.models  # noqa: F401 — registers every table on Base
 from app.core.database import AsyncSessionLocal, Base, engine, get_db
-from app.core.security import _BRIDGED_ORG_NAMESPACE, resolve_identity
+from app.core.security import _BRIDGED_ORG_NAMESPACE, _BRIDGED_USER_NAMESPACE, resolve_identity
 from app.models.asset import Asset, AssetStatus
 from app.models.embedding import Embedding
 from app.models.organization import Organization
@@ -27,8 +27,8 @@ from app.models.presentation_link import PresentationLink
 from app.models.project import Project
 from app.models.version import Version
 from app.services.purge import account_purge
-from app.services.purge.account_purge import purge_org
-from app.api.rest.internal import purge_user, verify_internal_caller, router as internal_router
+from app.services.purge.account_purge import purge_user as purge_service
+from app.api.rest.internal import purge_user as purge_endpoint, verify_internal_caller, router as internal_router
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -48,15 +48,11 @@ def _fake_request(host="127.0.0.1", headers=None):
 
 
 class _FakeS3:
-    """Stand-in for the MinIO client: records deleted keys, can fail some."""
-    def __init__(self, fail_keys=None, raise_batch=False):
+    def __init__(self, fail_keys=None):
         self.deleted = []
         self.fail_keys = set(fail_keys or [])
-        self.raise_batch = raise_batch
 
     async def delete_objects(self, Bucket, Delete):
-        if self.raise_batch:
-            raise RuntimeError("object store unreachable")
         deleted, errors = [], []
         for obj in Delete["Objects"]:
             key = obj["Key"]
@@ -68,65 +64,61 @@ class _FakeS3:
         return {"Deleted": deleted, "Errors": errors}
 
 
-def _install_fakes(monkeypatch, s3):
-    """Point the purge service at a fake store and a no-op index."""
+def _install_fakes(monkeypatch, s3, other_members=0):
+    """Point the purge service at a fake store, a no-op index and a stubbed
+    omnius membership count (so no live bucket/Qdrant/omnius_db is touched)."""
     index_calls = []
 
     async def _fake_index_delete(asset_ids, org_id):
         index_calls.append((list(asset_ids), org_id))
 
+    async def _fake_member_count(org_id, exclude_user_id):
+        return other_members
+
     monkeypatch.setattr(account_purge, "get_s3_client", lambda: s3)
     monkeypatch.setattr(account_purge, "delete_many_from_index", _fake_index_delete)
+    monkeypatch.setattr(account_purge, "count_other_org_members", _fake_member_count)
     return index_calls
 
 
-async def _seed_org(db, org_id, *, files=2, folders=1, blobs=True):
-    """Seed a full object graph for one org; return the file blob keys."""
-    org_uuid = uuid.UUID(org_id)
-    creator = uuid.uuid4()
+async def _seed_assets(db, org_uuid, creator, *, files=2, folders=1, blobs=True, with_children=True):
+    """Seed one user's asset graph under an org; return their blob keys."""
     blob_keys = []
-    db.add(Organization(id=org_uuid, name=f"org-{org_id[:8]}", slug=f"slug-{org_id[:8]}", owner_id=creator))
-    db.add(Project(id=uuid.uuid4(), organization_id=org_uuid, created_by=creator, name="proj"))
-
-    first_file = None
+    first = None
     for i in range(files):
         aid = uuid.uuid4()
-        key = f"{org_id}/file-{i}.bin" if blobs else None
+        key = f"{creator}/file-{i}.bin" if blobs else None
         if key:
             blob_keys.append(key)
         db.add(Asset(id=aid, organization_id=org_uuid, created_by=creator, name=f"f{i}",
                      asset_type="document", status=AssetStatus.READY, blob_ref=key))
-        if first_file is None:
-            first_file = aid
+        if first is None:
+            first = aid
             db.add(Version(id=uuid.uuid4(), asset_id=aid, organization_id=org_uuid,
-                           created_by=creator, version_number=1, blob_ref=f"{org_id}/ver-0.bin"))
+                           created_by=creator, version_number=1, blob_ref=f"{creator}/ver.bin"))
             if blobs:
-                blob_keys.append(f"{org_id}/ver-0.bin")
+                blob_keys.append(f"{creator}/ver.bin")
             db.add(Embedding(id=uuid.uuid4(), asset_id=aid, organization_id=org_uuid, model="m"))
             db.add(PresentationLink(id=uuid.uuid4(), file_id=aid, created_by=creator,
                                     organization_id=org_uuid, token=uuid.uuid4().hex[:16], mode="live"))
+    folder_ids = []
     for i in range(folders):
-        db.add(Asset(id=uuid.uuid4(), organization_id=org_uuid, created_by=creator,
-                     name=f"dir{i}", asset_type="folder", status=AssetStatus.READY))
+        fid = uuid.uuid4()
+        folder_ids.append(fid)
+        db.add(Asset(id=fid, organization_id=org_uuid, created_by=creator, name=f"dir{i}",
+                     asset_type="folder", status=AssetStatus.READY))
+    db.add(Project(id=uuid.uuid4(), organization_id=org_uuid, created_by=creator, name="proj"))
     db.add(Permission(id=uuid.uuid4(), organization_id=org_uuid, user_id=creator,
-                      resource_type="asset", resource_id=first_file, role="editor"))
-    await db.commit()
-    return blob_keys
+                      resource_type="asset", resource_id=first, role="editor"))
+    return blob_keys, folder_ids
 
 
-async def _org_counts(db, org_id):
+async def _count(db, model, **eq):
     from sqlalchemy import func, select
-    org_uuid = uuid.UUID(org_id)
-    out = {}
-    for name, model in (("assets", Asset), ("projects", Project), ("versions", Version),
-                        ("embeddings", Embedding), ("links", PresentationLink), ("perms", Permission)):
-        out[name] = (await db.execute(
-            select(func.count()).select_from(model).where(model.organization_id == org_uuid)
-        )).scalar()
-    out["orgs"] = (await db.execute(
-        select(func.count()).select_from(Organization).where(Organization.id == org_uuid)
-    )).scalar()
-    return out
+    q = select(func.count()).select_from(model)
+    for col, val in eq.items():
+        q = q.where(getattr(model, col) == val)
+    return (await db.execute(q)).scalar()
 
 
 # ── Internal-caller guard ───────────────────────────────────────────────────
@@ -141,8 +133,7 @@ def test_guard_rejects_non_loopback(monkeypatch):
 def test_guard_rejects_proxied(monkeypatch):
     monkeypatch.setenv("INTERNAL_SECRET", "testsecret")
     with pytest.raises(HTTPException) as e:
-        verify_internal_caller(_fake_request(headers={"X-Internal-Secret": "testsecret",
-                                                       "x-forwarded-for": "9.9.9.9"}))
+        verify_internal_caller(_fake_request(headers={"X-Internal-Secret": "testsecret", "x-forwarded-for": "9.9.9.9"}))
     assert e.value.status_code == 404
 
 
@@ -169,103 +160,160 @@ def test_guard_rejects_when_secret_unset(monkeypatch):
 
 def test_guard_allows_loopback_with_right_secret(monkeypatch):
     monkeypatch.setenv("INTERNAL_SECRET", "testsecret")
-    # No exception == allowed.
     verify_internal_caller(_fake_request(headers={"X-Internal-Secret": "testsecret"}))
 
 
-# ── org_id derivation matches resolve_identity ──────────────────────────────
+# ── user_id / org_id derivation matches resolve_identity ────────────────────
 
-async def test_org_id_derivation_matches_resolve_identity():
+async def test_identity_derivation_matches_resolve_identity(monkeypatch):
+    _install_fakes(monkeypatch, _FakeS3())
     username = "purge-user-alice"
-    expected = str(uuid.uuid5(_BRIDGED_ORG_NAMESPACE, username))
+    exp_user = str(uuid.uuid5(_BRIDGED_USER_NAMESPACE, username))
+    exp_org = str(uuid.uuid5(_BRIDGED_ORG_NAMESPACE, username))
     direct = await resolve_identity({"sub": username, "uid": "424242"}, trust_claims=False)
-    assert direct["org_id"] == expected
-    # The endpoint derives org_id the same way (empty org → zero counts).
+    assert direct["user_id"] == exp_user and direct["org_id"] == exp_org
     async with AsyncSessionLocal() as db:
-        resp = await purge_user(username=username, uid="424242", db=db)
-    assert resp["org_id"] == expected
-    assert resp["ok"] is True
-    assert resp["deleted"]["assets"] == 0
+        resp = await purge_endpoint(username=username, uid="424242", db=db)
+    assert resp["user_id"] == exp_user and resp["org_id"] == exp_org
+    assert resp["ok"] is True and resp["deleted"]["assets"] == 0 and resp["org_removed"] is False
 
 
-# ── Full purge + isolation + idempotency ────────────────────────────────────
+# ── Sole member: content gone AND org removed ───────────────────────────────
 
-async def test_purge_removes_everything_and_leaves_other_orgs(monkeypatch):
+async def test_sole_member_org_removed(monkeypatch):
     s3 = _FakeS3()
-    index_calls = _install_fakes(monkeypatch, s3)
-    org_a, org_b = str(uuid.uuid4()), str(uuid.uuid4())
+    _install_fakes(monkeypatch, s3)
+    org = uuid.uuid4()
+    user = uuid.uuid4()
     async with AsyncSessionLocal() as db:
-        keys_a = await _seed_org(db, org_a, files=3, folders=2)
-        await _seed_org(db, org_b, files=1, folders=1)
-
-    async with AsyncSessionLocal() as db:
-        counts = await purge_org(db, org_a)
+        db.add(Organization(id=org, name="solo", slug=f"s-{org.hex[:8]}", owner_id=user))
+        keys, _ = await _seed_assets(db, org, user, files=2, folders=1)
         await db.commit()
 
-    assert counts["assets"] == 3
-    assert counts["folders"] == 2
-    assert counts["projects"] == 1
-    assert counts["links"] == 1
-    assert counts["objects_removed"] == len(keys_a)
-    assert counts["objects_failed"] == 0
-    assert set(s3.deleted) == set(keys_a)
-    assert index_calls and index_calls[0][1] == org_a and len(index_calls[0][0]) == 5
-
     async with AsyncSessionLocal() as db:
-        gone = await _org_counts(db, org_a)
-        kept = await _org_counts(db, org_b)
-    assert all(v == 0 for v in gone.values()), gone
-    assert kept["assets"] == 2 and kept["projects"] == 1 and kept["orgs"] == 1
-
-    # Idempotent: a second purge finds nothing, returns zeros, never raises.
-    async with AsyncSessionLocal() as db:
-        again = await purge_org(db, org_a)
+        counts = await purge_service(db, str(user), str(org), uid=None)
         await db.commit()
-    assert again == {"assets": 0, "folders": 0, "projects": 0, "links": 0,
-                     "objects_removed": 0, "objects_failed": 0}
 
+    assert counts["assets"] == 2 and counts["folders"] == 1
+    assert counts["projects"] == 1 and counts["links"] == 1
+    assert counts["objects_removed"] == len(keys) and counts["objects_failed"] == 0
+    assert counts["org_removed"] is True and counts["org_kept_other_members"] is False
 
-async def test_purge_best_effort_when_object_removal_fails(monkeypatch):
-    org = str(uuid.uuid4())
     async with AsyncSessionLocal() as db:
-        keys = await _seed_org(db, org, files=2, folders=0)
+        assert await _count(db, Asset, organization_id=org) == 0
+        assert await _count(db, Organization, id=org) == 0
+        assert await _count(db, Version, organization_id=org) == 0
+        assert await _count(db, PresentationLink, organization_id=org) == 0
+
+    # Idempotent second call.
+    async with AsyncSessionLocal() as db:
+        again = await purge_service(db, str(user), str(org), uid=None)
+        await db.commit()
+    assert again["assets"] == 0 and again["links"] == 0
+    assert again["org_removed"] is False and again["org_kept_other_members"] is False
+
+
+# ── Shared org (content of another member remains): only user's own goes ────
+
+async def test_shared_org_keeps_other_members_content(monkeypatch):
+    s3 = _FakeS3()
+    _install_fakes(monkeypatch, s3)
+    org = uuid.uuid4()
+    user = uuid.uuid4()
+    other = uuid.uuid4()
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id=org, name="shared", slug=f"sh-{org.hex[:8]}", owner_id=user))
+        _, folder_ids = await _seed_assets(db, org, user, files=1, folders=1)
+        # Other member's file nested inside the purged user's folder.
+        other_asset = uuid.uuid4()
+        db.add(Asset(id=other_asset, organization_id=org, created_by=other, name="theirs",
+                     asset_type="document", status=AssetStatus.READY, parent_id=folder_ids[0],
+                     blob_ref=f"{other}/keep.bin"))
+        await db.commit()
+
+    async with AsyncSessionLocal() as db:
+        counts = await purge_service(db, str(user), str(org), uid=None)
+        await db.commit()
+
+    assert counts["org_removed"] is False
+    assert counts["org_kept_other_members"] is True
+    assert f"{other}/keep.bin" not in s3.deleted  # other member's blob untouched
+
+    async with AsyncSessionLocal() as db:
+        # user's own gone, other member's asset + org row kept
+        assert await _count(db, Asset, created_by=user) == 0
+        assert await _count(db, Asset, id=other_asset) == 1
+        assert await _count(db, Organization, id=org) == 1
+        # reparented to root (its parent folder was the purged user's, now gone)
+        kept = (await db.execute(select(Asset).where(Asset.id == other_asset))).scalar_one()
+        assert kept.parent_id is None
+
+
+# ── Shared org confirmed only via omnius membership (no content remains) ────
+
+async def test_shared_org_kept_via_membership(monkeypatch):
+    _install_fakes(monkeypatch, _FakeS3(), other_members=1)
+    org = uuid.uuid4()
+    user = uuid.uuid4()
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id=org, name="m", slug=f"m-{org.hex[:8]}", owner_id=user))
+        await _seed_assets(db, org, user, files=1, folders=0)
+        await db.commit()
+
+    async with AsyncSessionLocal() as db:
+        counts = await purge_service(db, str(user), str(org), uid=999)
+        await db.commit()
+
+    assert counts["org_removed"] is False and counts["org_kept_other_members"] is True
+    async with AsyncSessionLocal() as db:
+        assert await _count(db, Organization, id=org) == 1  # org kept — another member exists
+        assert await _count(db, Asset, created_by=user) == 0
+
+
+async def test_last_member_confirmed_via_membership(monkeypatch):
+    _install_fakes(monkeypatch, _FakeS3(), other_members=0)
+    org = uuid.uuid4()
+    user = uuid.uuid4()
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id=org, name="m0", slug=f"m0-{org.hex[:8]}", owner_id=user))
+        await _seed_assets(db, org, user, files=1, folders=0)
+        await db.commit()
+
+    async with AsyncSessionLocal() as db:
+        counts = await purge_service(db, str(user), str(org), uid=999)
+        await db.commit()
+
+    assert counts["org_removed"] is True
+    async with AsyncSessionLocal() as db:
+        assert await _count(db, Organization, id=org) == 0
+
+
+# ── Best-effort object store + invalid input ────────────────────────────────
+
+async def test_object_removal_failure_still_deletes_rows(monkeypatch):
+    org = uuid.uuid4()
+    user = uuid.uuid4()
+    async with AsyncSessionLocal() as db:
+        db.add(Organization(id=org, name="b", slug=f"b-{org.hex[:8]}", owner_id=user))
+        keys, _ = await _seed_assets(db, org, user, files=2, folders=0)
+        await db.commit()
     s3 = _FakeS3(fail_keys={keys[0]})
     _install_fakes(monkeypatch, s3)
 
     async with AsyncSessionLocal() as db:
-        counts = await purge_org(db, org)
+        counts = await purge_service(db, str(user), str(org), uid=None)
         await db.commit()
 
     assert counts["objects_failed"] == 1
     assert counts["objects_removed"] == len(keys) - 1
-    # DB rows are still fully gone despite the store failure.
     async with AsyncSessionLocal() as db:
-        gone = await _org_counts(db, org)
-    assert all(v == 0 for v in gone.values()), gone
+        assert await _count(db, Asset, created_by=user) == 0
 
 
-async def test_purge_endpoint_end_to_end(monkeypatch):
-    s3 = _FakeS3()
-    _install_fakes(monkeypatch, s3)
-    username = "purge-user-bob"
-    org = str(uuid.uuid5(_BRIDGED_ORG_NAMESPACE, username))  # uid omitted -> pure derivation
+async def test_invalid_ids_return_zeros():
     async with AsyncSessionLocal() as db:
-        await _seed_org(db, org, files=2, folders=1)
-
-    async with AsyncSessionLocal() as db:
-        resp = await purge_user(username=username, uid=None, db=db)
-        await db.commit()
-
-    assert resp["ok"] is True
-    assert resp["org_id"] == org
-    assert resp["deleted"] == {"assets": 2, "folders": 1, "projects": 1, "links": 1, "objects_removed": 3}
-    assert resp["objects_failed"] == 0
-
-
-async def test_purge_invalid_org_id_returns_zeros():
-    async with AsyncSessionLocal() as db:
-        counts = await purge_org(db, "not-a-uuid")
-    assert counts["assets"] == 0 and counts["objects_removed"] == 0
+        counts = await purge_service(db, "not-a-uuid", "also-bad", uid=None)
+    assert counts["assets"] == 0 and counts["org_removed"] is False
 
 
 # ── Validation + schema (no DB) ─────────────────────────────────────────────
@@ -279,22 +327,18 @@ def _throwaway_app():
 
 
 def test_missing_username_is_422():
-    client = TestClient(_throwaway_app())
-    assert client.request("DELETE", "/internal/user").status_code == 422
+    assert TestClient(_throwaway_app()).request("DELETE", "/internal/user").status_code == 422
 
 
 def test_non_numeric_uid_is_422():
-    client = TestClient(_throwaway_app())
-    r = client.request("DELETE", "/internal/user", params={"username": "x", "uid": "abc"})
+    r = TestClient(_throwaway_app()).request("DELETE", "/internal/user", params={"username": "x", "uid": "abc"})
     assert r.status_code == 422
 
 
 def test_route_absent_from_public_openapi():
     app = FastAPI()
     app.include_router(internal_router)
-    paths = app.openapi().get("paths", {})
-    assert "/internal/user" not in paths
-    # but the route really is registered (just hidden)
+    assert "/internal/user" not in app.openapi().get("paths", {})
     assert any(getattr(r, "path", "") == "/internal/user" for r in app.routes)
 
 
@@ -310,6 +354,5 @@ async def test_normal_asset_listing_unaffected():
             "name": "keep.txt", "asset_type": "document", "status": AssetStatus.READY,
         })
         await db.commit()
-        listing = await list_assets(db=db, user={"org_id": org, "roles": ["editor"]},
-                                    limit=50, offset=0)
+        listing = await list_assets(db=db, user={"org_id": org, "roles": ["editor"]}, limit=50, offset=0)
         assert str(asset.id) in {a["id"] for a in listing["assets"]}
