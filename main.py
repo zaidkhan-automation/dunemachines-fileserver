@@ -28,6 +28,7 @@ from app.api.rest.connectors import router as connectors_router
 from app.api.rest.permissions import router as permissions_router
 from app.api.rest.acl import router as acl_router
 from app.api.rest.omnius_files import router as omnius_files_router
+from app.api.rest.internal import router as internal_router
 from app.api.rest.presentation_links import router as presentation_links_router, public_router as presentation_links_public_router
 from app.connectors.github.webhook_handler import router as github_webhook_router
 from app.api.graphql.schema import graphql_router
@@ -120,6 +121,11 @@ app.include_router(presentation_links_public_router, prefix=PREFIX)
 app.include_router(github_webhook_router, prefix="/api/v1")
 app.include_router(graphql_router, prefix="/graphql")
 app.include_router(ws_router)
+
+# Mounted at bare /internal (no /api/ prefix) so nginx, which forwards only
+# /api/ to this app, never routes it; the loopback + shared-secret guard on
+# the router is the actual enforcement.
+app.include_router(internal_router)
 
 
 # ── Health & Info ─────────────────────────────────────────────────
